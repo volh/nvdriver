@@ -1,12 +1,18 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
-.PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
+.PHONY: all modules compute-module uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
+	cd $(ROOT) && \
+		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
+		python3 tools/check_kernel_module.py
+compute-module:
+	$(MAKE) -C $(ROOT)/src/nvidia all
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open nvidia_rs.ko
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
@@ -28,7 +34,8 @@ clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
-	@echo "make modules: build the nvidia_rs kernel module"
+	@echo "make modules: build the nvidia_rs kernel modules"
+	@echo "make compute-module: build and check nvidia_rs only, without DRM or companion modules"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
 	@echo "make test: run the Rust workspace tests on the host"
