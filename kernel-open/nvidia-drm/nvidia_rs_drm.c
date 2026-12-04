@@ -2351,7 +2351,7 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 /* ---- Planes ---- */
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
-				    struct drm_atomic_state *state)
+				    struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
@@ -2369,7 +2369,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 }
 
 static void nv_rs_plane_atomic_update(struct drm_plane *plane,
-				      struct drm_atomic_state *state)
+				      struct drm_atomic_commit *state)
 {
 	(void)plane;
 	(void)state;
@@ -2429,14 +2429,14 @@ static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 }
 
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
-				     struct drm_atomic_state *state)
+				     struct drm_atomic_commit *state)
 {
 	(void)state;
 	drm_crtc_vblank_on(crtc);
 }
 
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
-				      struct drm_atomic_state *state)
+				      struct drm_atomic_commit *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_kms_head_commit commit;
@@ -2452,7 +2452,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
-				    struct drm_atomic_state *state)
+				    struct drm_atomic_commit *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
