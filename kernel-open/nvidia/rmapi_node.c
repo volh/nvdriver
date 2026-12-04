@@ -771,7 +771,7 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 {
     (void)dev;
     if (mode)
-        *mode = 0666;
+        *mode = 0600;
     return NULL;
 }
 
@@ -4355,7 +4355,7 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
-    .fops = &nv_rs_rmapi_operations, .mode = 0666,
+    .fops = &nv_rs_rmapi_operations, .mode = 0600,
 };
 
 /* Lists the GPU on the control node and creates its device node
@@ -4392,7 +4392,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     node->misc.minor = MISC_DYNAMIC_MINOR;
     node->misc.name = node->name;
     node->misc.fops = &nv_rs_rmapi_gpu_operations;
-    node->misc.mode = 0666;
+    node->misc.mode = 0600;
     mutex_lock(&nv_rs_rmapi_lock);
     node->read32 = NULL;
     node->release = NULL;
