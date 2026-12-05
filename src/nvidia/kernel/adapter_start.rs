@@ -2355,6 +2355,68 @@ fn register_gp107_event_irq(lease: &GpuLease) -> Option<Gp107EventIrq> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct Gp107XpLink<'a> {
+    lease: &'a GpuLease,
+    saved: nv_rs_core::gpu::pcie_bif::XpLinkSwitchOutcome,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gp107XpLink<'_> {
+    fn drop(&mut self) {
+        const NOTE_XP_RESTORE: u32 = 0x4c47_0251;
+        let pci = self.lease.pci_token();
+        let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
+            unsafe { nv_rs_bringup_note(pci, NOTE_XP_RESTORE, 0x8000_0000) };
+            return;
+        };
+        let note = match nv_rs_core::gpu::pcie_bif::restore_xp_pcie_link_with_upstream(
+            self.saved,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+            &mut guard,
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            Ok(out) => ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width),
+            Err(status) => 0x8000_0000 | status.0,
+        };
+        unsafe { nv_rs_bringup_note(pci, NOTE_XP_RESTORE, note) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn raise_gp107_xp_link(lease: &GpuLease) -> Option<Gp107XpLink<'_>> {
+    const NOTE_XP_SWITCH: u32 = 0x4c47_0250;
+    let pci = lease.pci_token();
+    let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+    let mut recovery = None;
+    let result = nv_rs_core::gpu::pcie_bif::apply_xp_pcie_gen_override_with_upstream(
+        effective_force_pcie_gen(pci),
+        true,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        unsafe { nv_rs_pci_upstream_max_gen(pci) },
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        &mut guard,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut recovery,
+    );
+    drop(guard);
+    let note = match result {
+        Ok(Some(out)) => ((out.before as u32) << 16) | ((out.after as u32) << 8) | u32::from(out.width),
+        Ok(None) => 0,
+        Err(status) => 0x8000_0000 | status.0,
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_XP_SWITCH, note) };
+    let link = recovery.map(|saved| Gp107XpLink { lease, saved });
+    if result.is_err() {
+        drop(link);
+        return None;
+    }
+    link
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn serve_gp107_runtime(
     lease: &GpuLease,
@@ -2366,6 +2428,7 @@ fn serve_gp107_runtime(
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
+    let _link = raise_gp107_xp_link(lease);
     let _events = register_gp107_event_irq(lease);
     unsafe {
         let _api = ApiGuard::acquire();

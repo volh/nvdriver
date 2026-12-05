@@ -321,57 +321,70 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
+/* Zero means no upstream bridge; ~0U means its cap could not be established. */
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0;
+    u32 lnkcap = 0, gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
-    return lnkcap & PCI_EXP_LNKCAP_SLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+        return ~0U;
+    gen = lnkcap & PCI_EXP_LNKCAP_SLS;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    u32 gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return ~0U;
+    gen = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
-    u16 lnkctl2 = 0;
-    if (!device || target_gen < 1 || target_gen > 5)
+    u16 lnkctl2 = 0, readback = 0;
+    int ret;
+    if (!device || target_gen < 1 || target_gen > 6)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
+        return -ENODEV;
     if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+        return -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || target_gen > max_gen)
+    if (max_gen == 0 || max_gen > 6 || target_gen > max_gen)
         return -EINVAL;
     if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+        return -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    ret = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    if (ret)
+        return ret;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &readback) != 0 ||
+        (readback & PCI_EXP_LNKCTL2_TLS) != target_gen)
+        return -EIO;
+    return 0;
 }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
