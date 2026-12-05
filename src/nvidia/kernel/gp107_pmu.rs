@@ -291,6 +291,8 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
     },
 ];
 
+const VALIDATED_BOARD_DEVICES: [u16; 2] = [0x1cba, 0x1c8c];
+
 impl BoardGroups {
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
@@ -307,8 +309,13 @@ impl BoardGroups {
             }
             let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
             let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-            // The board data and measured clock path are for Quadro P2000 Mobile.
-            if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
+            // Boards whose ROM clock tables were validated: Quadro P2000 Mobile
+            // against stock PMU captures, GTX 1050 Ti Max-Q by offline parse.
+            let device = u16::from_le_bytes([pcir[6], pcir[7]]);
+            if pcir[..6] != *b"PCIR\xde\x10"
+                || !VALIDATED_BOARD_DEVICES.contains(&device)
+                || pcir[0x14] != 0
+            {
                 return Err(-95);
             }
             let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
