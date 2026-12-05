@@ -488,6 +488,7 @@ pub struct LiveEngine {
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
+    gr_golden_words: KernelVec<u32>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -570,6 +571,7 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             gp107_graphics: None,
+            gr_golden_words: KernelVec::new(),
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -810,6 +812,10 @@ impl LiveEngine {
         ];
         if self.pci.is_null() || !self.arch_mode.has_pmc_engine_events() {
             return;
+        }
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_01e4, (self.vram_cursor >> 20) as u32);
+            nv_rs_bringup_note(self.pci, 0x4c47_01e4, (self.vram_floor >> 20) as u32);
         }
         for offset in REGISTERS {
             let value = self.rd32(u64::from(offset));
@@ -2577,7 +2583,12 @@ impl LiveEngine {
         compute_preemption: Option<ComputePreemptMode>,
     ) -> bool {
         if let Some(mode) = compute_preemption {
-            if self.copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes).is_err() {
+            let copied = if self.cache_gp107_golden(image_bytes) {
+                self.write_gp107_pramin_words(address, self.gr_golden_words.as_slice())
+            } else {
+                self.copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes)
+            };
+            if copied.is_err() {
                 return false;
             }
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
@@ -2940,6 +2951,7 @@ impl LiveEngine {
         self.gp107_graphics = None;
         self.active = false;
         self.gr_ctx_vram = 0;
+        self.gr_golden_words.clear_and_free();
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
@@ -3222,6 +3234,97 @@ impl LiveEngine {
             |reg, value| self.write_pascal_register(reg, value).is_ok(),
             || self.flush_pascal_bar1().is_ok(),
         )
+    }
+
+    fn select_gp107_pramin(&self, address: u64) -> Result<u64, i32> {
+        let window = u32::try_from(address >> 16).map_err(|_| -22)?;
+        self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+            return Err(-5);
+        }
+        Ok(PRAMIN_BASE + (address & 0xffff))
+    }
+
+    #[inline(never)]
+    fn with_gp107_pramin(&self, body: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let result = body();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn cache_gp107_golden(&mut self, bytes: u64) -> bool {
+        if bytes & 3 != 0 || self.gr_ctx_vram & 3 != 0 {
+            return false;
+        }
+        let words = (bytes / 4) as usize;
+        if words != 0 && self.gr_golden_words.len() == words {
+            return true;
+        }
+        self.gr_golden_words.clear_and_free();
+        let Some(mut cache) = KernelVec::<u32>::new_zeroed(words) else {
+            return false;
+        };
+        let source = self.gr_ctx_vram;
+        let filled = self.with_gp107_pramin(|| {
+            let mut selected = None;
+            for (index, word) in cache.as_mut_slice().iter_mut().enumerate() {
+                let address = source + index as u64 * 4;
+                if selected != Some(address >> 16) {
+                    self.select_gp107_pramin(address)?;
+                    selected = Some(address >> 16);
+                }
+                *word = self.read_pci_checked(PRAMIN_BASE + (address & 0xffff)).ok_or(-5)?;
+            }
+            Ok(())
+        });
+        if filled.is_err() {
+            cache.clear_and_free();
+            return false;
+        }
+        self.gr_golden_words = cache;
+        true
+    }
+
+    #[inline(never)]
+    fn write_gp107_pramin_words(&self, dst: u64, words: &[u32]) -> Result<(), i32> {
+        if dst & 3 != 0 {
+            return Err(-22);
+        }
+        self.with_gp107_pramin(|| {
+            let mut selected = None;
+            for (index, &word) in words.iter().enumerate() {
+                let address = dst + index as u64 * 4;
+                if selected != Some(address >> 16) {
+                    self.select_gp107_pramin(address)?;
+                    selected = Some(address >> 16);
+                }
+                self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), word)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn verify_gp107_pramin_zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        self.with_gp107_pramin(|| {
+            let mut selected = None;
+            for offset in (0..bytes).step_by(4) {
+                let address = phys + offset;
+                if selected != Some(address >> 16) {
+                    self.select_gp107_pramin(address)?;
+                    selected = Some(address >> 16);
+                }
+                if self.read_pci_checked(PRAMIN_BASE + (address & 0xffff)) != Some(0) {
+                    return Err(-5);
+                }
+            }
+            Ok(())
+        })
     }
 
     #[inline(never)]
@@ -3660,8 +3763,12 @@ impl LiveEngine {
         };
         self.gr_ctx_count = 2;
         self.gp107_graphics = graphics.copied();
+        self.gr_golden_words.clear_and_free();
         if let Some(saved) = graphics {
             self.gr_ctx_vram = saved.template;
+            if !self.cache_gp107_golden(main_sz) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01e5, 0) };
+            }
         } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
@@ -4445,13 +4552,9 @@ impl Engine for LiveEngine {
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
+            || self.verify_gp107_pramin_zero(page, Span::PAGE).is_err()
         {
             return status::INVALID_STATE;
-        }
-        for offset in (0..Span::PAGE).step_by(4) {
-            if self.pramin_read32_checked(page + offset) != Some(0) {
-                return status::INVALID_STATE;
-            }
         }
         status::OK
     }

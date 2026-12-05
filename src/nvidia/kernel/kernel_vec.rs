@@ -158,22 +158,27 @@ impl<T> KernelVec<T> {
     }
 }
 
-impl KernelVec<usize> {
-    /// Allocates a zero-initialized slab of `count` `usize` elements (for which the all-zero
+/// Integer element types whose all-zero bit pattern is a valid value.
+pub trait ZeroValid {}
+impl ZeroValid for usize {}
+impl ZeroValid for u32 {}
+
+impl<T: ZeroValid> KernelVec<T> {
+    /// Allocates a zero-initialized slab of `count` elements (for which the all-zero
     /// bit pattern is always valid). Returns `None` on zero length, overflow, or OOM.
     #[inline(never)]
     pub fn new_zeroed(count: usize) -> Option<Self> {
         if count == 0 {
             return None;
         }
-        let bytes = count.checked_mul(mem::size_of::<usize>())?;
-        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed memory or NULL on OOM, and `0usize` is valid.
+        let bytes = count.checked_mul(mem::size_of::<T>())?;
+        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed memory or NULL on OOM, and zero is valid for `T`.
         let raw = unsafe { nv_rs_uvm_kvzalloc(bytes) };
         if raw.is_null() {
             return None;
         }
         Some(Self {
-            ptr: raw.cast::<usize>(),
+            ptr: raw.cast::<T>(),
             len: count,
             cap: count,
         })
