@@ -416,6 +416,10 @@ pub enum EngineArchMode {
 }
 
 impl EngineArchMode {
+    pub const fn has_pmc_engine_events(self) -> bool {
+        matches!(self, Self::VoltaGv100 | Self::Pascal(ChipId::Gp107))
+    }
+
     pub const fn is_legacy_8b_runlist(self) -> bool {
         matches!(self, Self::Maxwell(_) | Self::Pascal(_))
     }
@@ -739,19 +743,9 @@ impl LiveEngine {
         // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
         // (ga10x_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
-        if self.active
-            && !self.pci.is_null()
-            && !unsafe { nv_rs_live_pci_irq() }
-            && self.irq_handle.is_null()
-            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        if self.active && !unsafe { nv_rs_live_pci_irq() } && self.arch_mode.has_pmc_engine_events()
         {
-            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null()
-                && r#gen != 0
-                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
-            {
-                self.irq_handle = raw;
-            }
+            self.arm_pmc_engine_events();
             return;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
@@ -767,9 +761,7 @@ impl LiveEngine {
             if !raw.is_null() && r#gen != 0 {
                 let err = if self.bound_irq_handle == raw && self.bound_irq_gen == r#gen {
                     0
-                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-                    && cfg!(not(nv_rs_edu_guest))
-                {
+                } else if self.arch_mode.has_pmc_engine_events() && cfg!(not(nv_rs_edu_guest)) {
                     // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
                     // non-stall interrupts (ga10x_events.rs)
                     #[cfg(not(nv_rs_edu_guest))]
@@ -806,6 +798,40 @@ impl LiveEngine {
             }
         } else {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+        }
+    }
+
+    #[inline(never)]
+    fn note_pmc_engine_event_state(&mut self) {
+        const NOTE_EVENT_REGISTER: u32 = 0x4c47_01e1;
+        const REGISTERS: [u32; 12] = [
+            0x104, 0x144, 0x40_0120, 0x40_0124, 0x10_4410, 0x10_440c, 0x10_4490, 0x10_448c,
+            0x10_4510, 0x10_450c, 0x10_4590, 0x10_458c,
+        ];
+        if self.pci.is_null() || !self.arch_mode.has_pmc_engine_events() {
+            return;
+        }
+        for offset in REGISTERS {
+            let value = self.rd32(u64::from(offset));
+            unsafe {
+                nv_rs_bringup_note(self.pci, NOTE_EVENT_REGISTER, offset);
+                nv_rs_bringup_note(self.pci, NOTE_EVENT_REGISTER, value);
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn arm_pmc_engine_events(&mut self) {
+        if self.pci.is_null() || !self.irq_handle.is_null() || !self.arch_mode.has_pmc_engine_events() {
+            return;
+        }
+        let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+        if !raw.is_null()
+            && r#gen != 0
+            && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
+        {
+            self.irq_handle = raw;
         }
     }
 
@@ -2714,6 +2740,7 @@ impl LiveEngine {
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
         self.disable_replayable_fault_buffer();
+        self.note_pmc_engine_event_state();
         self.disarm_pgraph_irq();
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
@@ -3640,6 +3667,8 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        #[cfg(not(nv_rs_edu_guest))]
+        self.arm_pmc_engine_events();
         Ok(())
     }
 

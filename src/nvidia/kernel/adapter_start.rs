@@ -2322,8 +2322,42 @@ fn park_legacy_runtime(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct Gp107EventIrq {
+    pci: *mut core::ffi::c_void,
+    _registration: ColdRegistration,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gp107EventIrq {
+    fn drop(&mut self) {
+        crate::rmapi_engine::set_cold_irq_handle(self.pci, core::ptr::null_mut());
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn register_gp107_event_irq(lease: &GpuLease) -> Option<Gp107EventIrq> {
+    const NOTE_GP107_EVENT_IRQ: u32 = 0x4c47_01e0;
+    let pci = lease.pci_token();
+    let registered = unsafe { lease.lock_register_io() }
+        .and_then(|mut guard| unsafe { ColdRegistration::register(&mut guard) });
+    match registered {
+        Ok(registration) => {
+            crate::rmapi_engine::set_cold_irq_handle(pci, registration.raw_ptr());
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP107_EVENT_IRQ, registration.mode()) };
+            Some(Gp107EventIrq { pci, _registration: registration })
+        }
+        Err(error) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP107_EVENT_IRQ, 0x8000_0000 | error as u32) };
+            None
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn serve_gp107_runtime(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
@@ -2332,6 +2366,7 @@ fn serve_gp107_runtime(
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
+    let _events = register_gp107_event_irq(lease);
     unsafe {
         let _api = ApiGuard::acquire();
         if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
@@ -2397,7 +2432,7 @@ fn try_gp107_runtime_clock(
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime_with_clock(
         lease, shadow, fb_bytes, graphics, &board,
-        |resources, clock| serve_gp107_runtime(pci, profile, fb_bytes, resources, Some(clock)),
+        |resources, clock| serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, Some(clock)),
     );
     note_gp107_retirement(pci);
     match result {
@@ -2460,7 +2495,7 @@ fn try_gp107_signed_runtime(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, None)
+        serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, None)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
