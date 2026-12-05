@@ -1605,7 +1605,7 @@ static void nv_rs_proc_init(void)
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("registry", 0444, nv_rs_proc_nvidia, nv_rs_proc_registry_show);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
-    proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
+    proc_create("gpu-prio", 0600, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
     if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
         path_put(&existing);
