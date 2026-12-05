@@ -50,6 +50,10 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
     0x10_4040, 0x10_4044, 0x10_4048, 0x10_404c, 0x10_4050, 0x10_4054, 0x10_4058, 0x10_405c,
     0x10_4060, 0x10_4034, 0x10_4038,
 ];
+pub const PASCAL_PCE2LCE_CONFIG: u32 = 0x10_402c;
+const PASCAL_PCE_FIELDS: usize = 3;
+const PASCAL_GRCE_SHARED_BIT: u32 = 3;
+const GP107_LCE_COUNT: u32 = 4;
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 fn register_unreadable(word: u32) -> bool {
@@ -133,10 +137,10 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100..GP107 default to 2 shared GRCEs + 2 async CEs (0x0f);
+            // GP108 exposes GRCE0 + async CE2 (0x05).
             0x130 => {
-                if arch[1] >= 7 {
+                if arch[1] >= 8 {
                     Some(Self::from_present_mask(0x05, 0x01))
                 } else {
                     Some(Self::from_present_mask(0x0f, 0x03))
@@ -146,6 +150,29 @@ impl CeMapping {
             0x150 => Some(Self::from_present_mask(0x0f, 0x03)),
             _ => None,
         }
+    }
+
+    pub fn from_gp107_registers(pce2lce_config: u32, grce_config: u32) -> Option<Self> {
+        if register_unreadable(pce2lce_config) || register_unreadable(grce_config) {
+            return None;
+        }
+        let mut mapping = Self {
+            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+            grce: [0; GRCE_COUNT],
+        };
+        for (pce, slot) in mapping.pce2lce[..PASCAL_PCE_FIELDS].iter_mut().enumerate() {
+            let lce = (pce2lce_config >> (4 * pce)) & 0x7;
+            if lce < GP107_LCE_COUNT {
+                *slot = lce;
+            }
+        }
+        for (grce, slot) in mapping.grce.iter_mut().enumerate() {
+            let shared_bit = PASCAL_GRCE_SHARED_BIT + 8 * grce as u32;
+            if (grce_config >> shared_bit) & 1 != 0 {
+                *slot = GRCE_SHARED;
+            }
+        }
+        Some(mapping)
     }
 
     fn decode_partial_pce(
@@ -310,12 +337,13 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
 /// 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: the count, then one NV2080 engine type
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
-pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
+pub fn engines(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
     // By reference: iterating the table by value copies it with a memcpy call, which the
     // kernel build of this crate does not link.
     for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::records(stage).any(|(_, engine)| engine == *descriptor) {
+        let owns_record = class_db::records(stage).any(|(_, engine)| engine == *descriptor);
+        if !valid || !owns_record || !class_db::engine_exists_on_arch(arch, *descriptor) {
             continue;
         }
         let offset = 4 + 4 * count;
@@ -326,24 +354,6 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
         count += 1;
     }
     params[..4].copy_from_slice(&(count as u32).to_le_bytes());
-    status::OK
-}
-
-/// Engine list returned by NVIDIA on Quadro P2000 Mobile.
-pub(crate) fn quadro_p2000_mobile_engines(params: &mut [u8]) -> NvStatus {
-    const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
-    if params.len() < ENGINES_BYTES {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
-    for (word, &engine) in params[4..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(ENGINES.iter())
-    {
-        *word = core::hint::black_box(engine).to_le_bytes();
-    }
     status::OK
 }
 
@@ -360,7 +370,10 @@ mod tests {
         assert_eq!(mapping.stubbed(), 0x100);
         let fuse = DisplayFuse { jtag: 0xa, fuse: 1 };
         let mut block = [0xa5u8; ENGINES_BYTES];
-        assert_eq!(engines(stage(fuse, &mapping), &mut block), status::OK);
+        assert_eq!(
+            engines([0x140, 0, 0xa1], stage(fuse, &mapping), &mut block),
+            status::OK
+        );
         let word =
             |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
         assert_eq!(word(0), 15);

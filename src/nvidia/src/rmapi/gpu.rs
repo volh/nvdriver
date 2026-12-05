@@ -2811,10 +2811,6 @@ impl GpuFacts {
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
         Some(match self.ce {
-            CeState::Loaded(mapping) if self.is_quadro_p2000_mobile() => {
-                // Keep the class database consistent with the four reported logical CEs.
-                Stage::Loaded(fuse, mapping.stubbed() & !0x0f)
-            }
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
@@ -2841,9 +2837,6 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
-    }
-    fn is_quadro_p2000_mobile(&self) -> bool {
-        self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -3798,6 +3791,47 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+fn pascal_ce_cap(arch: [u32; 3], active_nvlink_mask: u32, mapping: &CeMapping, lce: usize) -> u16 {
+    if arch[1] == 0 && active_nvlink_mask == 0 {
+        return gp100_pcie_ce_cap(mapping, lce);
+    }
+    if arch[1] == 7 {
+        return gp107_ce_cap(lce);
+    }
+    gp10x_ce_cap(active_nvlink_mask, mapping, lce)
+}
+
+fn gp100_pcie_ce_cap(mapping: &CeMapping, lce: usize) -> u16 {
+    // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
+    // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
+    // no BL_SIZE_GT_64K (0x80) bit.
+    match lce {
+        0 => 0x0364,
+        1 => 0x0368,
+        2 if mapping.grce_shared(2) => 0x0363,
+        2 => 0x0361,
+        _ => 0x0360,
+    }
+}
+
+fn gp107_ce_cap(lce: usize) -> u16 {
+    match lce {
+        0 | 1 => 0x03e3,
+        _ => 0x03e0,
+    }
+}
+
+fn gp10x_ce_cap(active_nvlink_mask: u32, mapping: &CeMapping, lce: usize) -> u16 {
+    match lce {
+        0 | 1 if mapping.grce_shared(lce) => 0x01e3,
+        0 | 1 => 0x01e1,
+        2 => 0x03e4,
+        3 => 0x03e8,
+        _ if active_nvlink_mask != 0 => 0x03f0,
+        _ => 0x03e0,
+    }
+}
+
 /// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
 /// - Maxwell (`0x110`/`0x120`): matches stock 580.178.04 `NV2080_CTRL_CE_CAPS` (no
 ///   `BL_SIZE_GT_64K`): async CE = `0x0360` (`SYSMEM | P2P | NONPIPELINED_BL | PIPELINED_BL`),
@@ -3805,7 +3839,9 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
 ///   `0x07` on GM200/GM204; verified against bare-metal Tesla M10 recording in #245).
 /// - Pascal (`0x130`): `BL_SIZE_GT_64K` (`0x80`) supported; GRCE0/1 = `0x01e3` (shared) or
 ///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
-///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
+///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177). GP107 reports
+///   GRCE0/1 = `0x03e3` and async CE2/CE3 = `0x03e0` (stock 580 on Quadro P2000 Mobile and
+///   GTX 1050 Ti Max-Q).
 /// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
@@ -3842,58 +3878,21 @@ pub fn ce_all_caps_for_arch(
         }
         0x130 => {
             clear(params);
-            let max_lce: usize = if arch[1] == 0 {
-                6
-            } else if arch[1] <= 6 {
-                4
-            } else {
-                3
+            let max_lce: usize = match arch[1] {
+                0 => 6,
+                1..=7 => 4,
+                _ => 3,
             };
             let max_mask: u32 = (1u32 << max_lce) - 1;
             let mut present = (!mapping.stubbed()) & max_mask;
             if present == 0 {
-                present = if arch[1] >= 7 { 0x05 } else { 0x0f };
+                present = if arch[1] >= 8 { 0x05 } else { 0x0f };
             }
             for lce in 0..max_lce {
                 if (present >> lce) & 1 == 0 {
                     continue;
                 }
-                let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
-                    // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
-                    // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
-                    // no BL_SIZE_GT_64K (0x80) bit.
-                    match lce {
-                        0 => 0x0364,
-                        1 => 0x0368,
-                        2 => {
-                            if mapping.grce_shared(2) {
-                                0x0363
-                            } else {
-                                0x0361
-                            }
-                        }
-                        _ => 0x0360,
-                    }
-                } else {
-                    match lce {
-                        0 | 1 => {
-                            if mapping.grce_shared(lce) {
-                                0x01e3
-                            } else {
-                                0x01e1
-                            }
-                        }
-                        2 => 0x03e4,
-                        3 => 0x03e8,
-                        _ => {
-                            if active_nvlink_mask != 0 {
-                                0x03f0
-                            } else {
-                                0x03e0
-                            }
-                        }
-                    }
-                };
+                let cap = pascal_ce_cap(arch, active_nvlink_mask, mapping, lce);
                 if 2 * lce + 1 < params.len() {
                     params[2 * lce] = (cap & 0xff) as u8;
                     params[2 * lce + 1] = (cap >> 8) as u8;
@@ -7991,16 +7990,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS
-                if gpu.swept && gpu.is_quadro_p2000_mobile() && gpu.ce != CeState::NotLoaded =>
-            {
-                clear(params);
-                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
-                put(params, 0, 0x03e3_03e3);
-                put(params, 4, 0x03e0_03e0);
-                put(params, 0x80, 0x0f);
-                status::OK
-            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -8383,17 +8372,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
-                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let arch = gpu.arch();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
-                if p2000_mobile {
-                    return kernel_ce::quadro_p2000_mobile_engines(params);
-                }
                 match stage {
-                    Some(stage) => kernel_ce::engines(stage, params),
+                    Some(stage) => kernel_ce::engines(arch, stage, params),
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }

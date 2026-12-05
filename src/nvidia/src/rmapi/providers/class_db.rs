@@ -34,6 +34,8 @@ pub const ENGINE_INVALID: u32 = 0xb33b_1500;
 pub const ENGINE_KERNEL_DISPLAY: u32 = 0x5595_2e00;
 /// Engine descriptor of copy engine 0 (`ENG_CE(0)`); the instance is the low byte.
 pub const ENGINE_COPY: u32 = 0x793c_eb00;
+const ENGINE_NVENC: u32 = 0xe97b_6c00;
+const GP107_NVENC_COUNT: u32 = 1;
 /// Register the Jtag function `_nv039060rm` reads before every fuse word.
 pub const JTAG_REGISTER: u32 = 0x13_73a0;
 /// Fuse word of id 0xff00003b: fuse block 0x21000 + 0xc04.
@@ -139,9 +141,16 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 /// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
 /// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
 /// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
+pub const fn engine_exists_on_arch(arch: [u32; 3], engine: u32) -> bool {
+    let gp107 = arch[0] == 0x130 && arch[1] == 7;
+    let nvenc_instance = engine & !0xff == ENGINE_NVENC;
+    !(gp107 && nvenc_instance && (engine & 0xff) >= GP107_NVENC_COUNT)
+}
+
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     let base = records(stage).filter_map(move |(class, engine)| {
-        map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
+        let mapped = map_class_for_arch(arch, class)?;
+        engine_exists_on_arch(arch, engine).then_some((mapped, engine))
     });
     let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0)
         .then(move || {

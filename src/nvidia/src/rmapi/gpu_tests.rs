@@ -1469,6 +1469,101 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     );
 }
 
+const GP107_STOCK_ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
+
+fn gp107_attach_registers(pce2lce_config: u32, grce_config: u32) -> [u32; 31] {
+    let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
+    registers[0] = 0xa;
+    registers[1] = 1;
+    registers[2 + kernel_ce::PCE_COUNT] = grce_config;
+    registers[30] = pce2lce_config;
+    registers
+}
+
+fn gp107_copy_engine_replies(pci_device: u16, registers: &[u32; 31]) -> (Vec<u8>, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = pci_device;
+    let pci = (u32::from(pci_device) << 16) | 0x10de;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, pci, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, registers).unwrap();
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let mut control = |cmd: u32, len: usize| {
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        params
+    };
+    let caps = control(CMD_CE_ALL_CAPS, 136);
+    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    (caps, engines)
+}
+
+fn engine_ids(engines: &[u8]) -> Vec<u32> {
+    let count = word(engines, 0) as usize;
+    (0..count)
+        .map(|index| word(engines, 4 + index * 4))
+        .collect()
+}
+
+#[test]
+fn gtx_1050_ti_max_q_decodes_pascal_copy_engines_like_stock() {
+    let registers = gp107_attach_registers(0x0000_0732, 0x0000_0808);
+    let (caps, engines) = gp107_copy_engine_replies(0x1c8c, &registers);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    assert!(caps[8..0x80].iter().all(|&byte| byte == 0));
+    assert_eq!(engine_ids(&engines), GP107_STOCK_ENGINES);
+}
+
+#[test]
+fn gp107_unshared_grce_without_pce_is_stubbed() {
+    let registers = gp107_attach_registers(0x0000_0732, 0x0000_0008);
+    let (caps, engines) = gp107_copy_engine_replies(0x1c8c, &registers);
+    assert_eq!(word(&caps, 0), 0x0000_03e3);
+    assert_eq!(word(&caps, 0x80), 0x0d);
+    assert!(!engine_ids(&engines).contains(&10));
+}
+
+#[test]
+fn gp107_pce_assigned_grce_stays_present_without_shared_bit() {
+    let registers = gp107_attach_registers(0x0000_0132, 0x0000_0008);
+    let (caps, engines) = gp107_copy_engine_replies(0x1c8c, &registers);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    assert_eq!(engine_ids(&engines), GP107_STOCK_ENGINES);
+}
+
+#[test]
+fn gp107_unreadable_copy_engine_registers_fall_back_to_stock_topology() {
+    let registers = gp107_attach_registers(0xbadf_5040, 0xbadf_5040);
+    let (caps, engines) = gp107_copy_engine_replies(0x1c8c, &registers);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    assert_eq!(engine_ids(&engines), GP107_STOCK_ENGINES);
+}
+
 #[test]
 fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
     let mut node = Box::new(Node::new());

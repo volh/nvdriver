@@ -16,7 +16,7 @@ use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites}
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
-use crate::rmapi::gpu::{Bound, CeState, GpuClasses, Kind};
+use crate::rmapi::gpu::{Bound, CeState, GpuClasses, GpuFacts, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
@@ -40,9 +40,9 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`kernel_ce::REGISTERS`), the nine GV100 GPC/TPC floorsweeping registers
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
-/// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
-/// (`0x20400`).
-pub const ATTACH_REGISTERS: [u32; 30] = [
+/// (`0xa10000 + 0x8000 * i`, `i = 0..6`), the thermal sensor `NV_THERM_I2CS_SENSOR_00`
+/// (`0x20400`), and the packed Pascal PCE-LCE word (`kernel_ce::PASCAL_PCE2LCE_CONFIG`).
+pub const ATTACH_REGISTERS: [u32; 31] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -73,6 +73,7 @@ pub const ATTACH_REGISTERS: [u32; 30] = [
     0xa3_0000,
     0xa3_8000,
     0x2_0400,
+    kernel_ce::PASCAL_PCE2LCE_CONFIG,
 ];
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -3843,18 +3844,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
-        let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
-            && arch[..2] == [0x130, 0]
-            && active_nvlink_mask == 0
-            && CeMapping::gp100_topology_unreadable(&words)
-        {
-            // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
-            // Publish one mapping for the CE caps and engine/class enumeration.
-            Some(CeMapping::from_present_mask(0x07, 0))
-        } else {
-            CeMapping::from_registers_for_arch(arch, &words)
-        };
+        let mapping = attach_ce_mapping(facts, &words, values[30]);
         facts.ce = match mapping {
             Some(mapping) => CeState::Loaded(mapping),
             None => CeState::Unknown,
@@ -3951,6 +3941,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         );
         freed
     }
+}
+
+fn attach_ce_mapping(
+    facts: &GpuFacts,
+    words: &[u32; kernel_ce::REGISTERS.len()],
+    pascal_pce2lce_config: u32,
+) -> Option<CeMapping> {
+    let arch = facts.arch();
+    if arch[..2] == [0x130, 7] {
+        return CeMapping::from_gp107_registers(pascal_pce2lce_config, words[kernel_ce::PCE_COUNT])
+            .or_else(|| CeMapping::default_for_arch(arch));
+    }
+    if facts.pci_device_id == 0x15f8_10de
+        && arch[..2] == [0x130, 0]
+        && facts.active_nvlink_mask == 0
+        && CeMapping::gp100_topology_unreadable(words)
+    {
+        // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+        // Publish one mapping for the CE caps and engine/class enumeration.
+        return Some(CeMapping::from_present_mask(0x07, 0));
+    }
+    CeMapping::from_registers_for_arch(arch, words)
 }
 
 #[cfg(test)]
