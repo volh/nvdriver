@@ -804,9 +804,9 @@ impl LiveEngine {
     #[inline(never)]
     fn note_pmc_engine_event_state(&mut self) {
         const NOTE_EVENT_REGISTER: u32 = 0x4c47_01e1;
-        const REGISTERS: [u32; 12] = [
-            0x104, 0x144, 0x40_0120, 0x40_0124, 0x10_4410, 0x10_440c, 0x10_4490, 0x10_448c,
-            0x10_4510, 0x10_450c, 0x10_4590, 0x10_458c,
+        const REGISTERS: [u32; 15] = [
+            0x100, 0x140, 0x40_0100, 0x104, 0x144, 0x40_0120, 0x40_0124, 0x10_4410,
+            0x10_440c, 0x10_4490, 0x10_448c, 0x10_4510, 0x10_450c, 0x10_4590, 0x10_458c,
         ];
         if self.pci.is_null() || !self.arch_mode.has_pmc_engine_events() {
             return;
@@ -3668,7 +3668,9 @@ impl LiveEngine {
         }
         self.active = true;
         #[cfg(not(nv_rs_edu_guest))]
-        self.arm_pmc_engine_events();
+        if self.arch_mode.has_pmc_engine_events() {
+            self.arm_pgraph_irq();
+        }
         Ok(())
     }
 
