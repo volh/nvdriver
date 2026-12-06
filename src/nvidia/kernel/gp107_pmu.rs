@@ -1232,6 +1232,7 @@ impl Session {
         io.note(NOTE_MCLK, (u32::from(up) << 31) | (source << 24) | (ctrl & 0xff_ffff));
         unsafe extern "C" {
             fn nv_rs_gp107_fbpa160_bit4() -> bool;
+            fn nv_rs_gp107_fbpa390_clear() -> bool;
         }
         // Experiment (opt-in): stock-warm reads 0x900160 = 0x13, the cold
         // P0 path 0x03. Notes 0x4c4702f0 before, 0x4c4702f1 after.
@@ -1242,6 +1243,18 @@ impl Session {
             io.write_register(FBPA_160, before | 0x10)?;
             let after = io.register(FBPA_160)?;
             io.note(0x4c47_02f1, after);
+        }
+        // Experiment (opt-in): stock-warm reads 0x900390/0x900394 = 0, the
+        // cold P0 path has them set. Notes 0x4c4702f2 before and 0x4c4702f3
+        // after, 0x900390 first, then 0x900394.
+        if cold && unsafe { nv_rs_gp107_fbpa390_clear() } {
+            for register in [0x90_0390u32, 0x90_0394] {
+                let before = io.register(register)?;
+                io.note(0x4c47_02f2, before);
+                io.write_register(register, 0)?;
+                let after = io.register(register)?;
+                io.note(0x4c47_02f3, after);
+            }
         }
         Ok(())
     }

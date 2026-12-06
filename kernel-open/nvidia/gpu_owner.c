@@ -127,6 +127,12 @@ static bool gp107_fbpa160_bit4;
 module_param(gp107_fbpa160_bit4, bool, 0400);
 MODULE_PARM_DESC(gp107_fbpa160_bit4, "GP107 experiment: set FBPA 0x900160 bit 4 after the cold memory-clock switch to P0 (default off)");
 bool nv_rs_gp107_fbpa160_bit4(void) { return gp107_fbpa160_bit4; }
+/* Experiment (2026-12-06): stock-warm reads 0x900390/0x900394 = 0, the cold
+ * P0 path has them set. Clear both after the cold P0 switch. */
+static bool gp107_fbpa390_clear;
+module_param(gp107_fbpa390_clear, bool, 0400);
+MODULE_PARM_DESC(gp107_fbpa390_clear, "GP107 experiment: clear FBPA 0x900390/0x900394 after the cold memory-clock switch to P0 (default off)");
+bool nv_rs_gp107_fbpa390_clear(void) { return gp107_fbpa390_clear; }
 static bool gp107_mclk_cold = true;
 module_param(gp107_mclk_cold, bool, 0400);
 MODULE_PARM_DESC(gp107_mclk_cold, "Replay stock's memory state init and first-open training, then switch MCLK, after nvidia_rs's own cold POST (default on)");
