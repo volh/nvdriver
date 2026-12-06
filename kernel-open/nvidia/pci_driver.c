@@ -3,6 +3,7 @@
 #include <linux/pci.h>
 #include <linux/delay.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -69,6 +70,27 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+/* GP107 runtime D3 (opt-in, experimental): release the PCI core's probe-time
+ * runtime-PM reference so the idle GPU can suspend (runtime stop, D3hot, then
+ * D3cold through the root port's ACPI power resource). The reference is taken
+ * back before prepare_remove and removal, which touch the hardware. */
+static bool gp107_rtd3;
+module_param(gp107_rtd3, bool, 0444);
+MODULE_PARM_DESC(gp107_rtd3, "GP107: allow runtime suspend to D3 when idle (experimental, default off)");
+static bool nv_rs_rtd3_armed;
+static DEFINE_MUTEX(nv_rs_rtd3_lock);
+
+static void nv_rs_rtd3_disarm(struct pci_dev *pdev)
+{
+    mutex_lock(&nv_rs_rtd3_lock);
+    if (nv_rs_rtd3_armed) {
+        pm_runtime_get_sync(&pdev->dev);
+        pm_runtime_dont_use_autosuspend(&pdev->dev);
+        nv_rs_rtd3_armed = false;
+    }
+    mutex_unlock(&nv_rs_rtd3_lock);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -121,6 +143,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
+    if (gp107_rtd3 && ((info.boot0 >> 20) & 0x1ff) == 0x137) {
+        mutex_lock(&nv_rs_rtd3_lock);
+        pm_runtime_set_autosuspend_delay(&pdev->dev, 5000);
+        pm_runtime_use_autosuspend(&pdev->dev);
+        pm_runtime_mark_last_busy(&pdev->dev);
+        nv_rs_rtd3_armed = true;
+        pm_runtime_put_autosuspend(&pdev->dev);
+        mutex_unlock(&nv_rs_rtd3_lock);
+        dev_info(&pdev->dev, "GP107 runtime D3 armed (autosuspend 5 s)\n");
+    }
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
@@ -130,6 +162,7 @@ fail_lease:
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    nv_rs_rtd3_disarm(pdev);
     if (!owner) return;
     nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_hwmon_unregister(pdev);
@@ -455,6 +488,7 @@ static ssize_t prepare_remove_store(struct device *dev,
 
     if (!sysfs_streq(buf, "1"))
         return -EINVAL;
+    nv_rs_rtd3_disarm(to_pci_dev(dev));
     status = nv_rs_gpu_owner_prepare_remove(dev_get_drvdata(dev));
     if (status)
         return status;
