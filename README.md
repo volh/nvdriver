@@ -1,5 +1,7 @@
 # nvdriver
 
+> **This fork, branch `gp107-laptop`:** GTX 1050 Ti / Max-Q (GP107) laptop support, work in progress and not merged upstream. Cold start without the stock driver, CUDA (llama.cpp), a native Pascal display path through a Thunderbolt dock, GPU off when idle. Status, results and how to try it: [docs/GP107-LAPTOP.md](docs/GP107-LAPTOP.md).
+
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai
