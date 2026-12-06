@@ -1818,6 +1818,10 @@ static void kms_gp107_commit_head(struct nv_rs_kms_device *dev,
 	mode.vtotal = commit->mode.vtotal;
 	/* DRM_MODE_FLAG_PHSYNC (bit 0), DRM_MODE_FLAG_PVSYNC (bit 2). */
 	mode.flags = (commit->mode.flags & 1U) | ((commit->mode.flags >> 1) & 2U);
+	/* Diagnostic: where KWin writes (BAR1) and where we scan out (VRAM). */
+	pr_info_ratelimited("nvidia_rs_modeset: GP107 fb vram 0x%llx+0x%x bar1 0x%llx pitch %u %ux%u fourcc %08x\n",
+			    mem->vram_offset, commit->fb_offset, mem->bar1_phys, commit->fb_pitch,
+			    commit->fb_width, commit->fb_height, commit->fb_format);
 	rc = nv_rs_modeset_gp107_commit(dev->gpu_id, &mode,
 					mem->vram_offset + commit->fb_offset, commit->fb_pitch);
 	if (rc)

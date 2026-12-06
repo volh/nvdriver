@@ -1175,7 +1175,21 @@ impl LiveEngine {
         let req = ModeRequest { timing, raster, link, fb, pitch };
         self.gp107_set_mode(rom, out.flags, &req).map_err(|(_, e)| e)?;
         self.gp107_scanout = Some(Gp107Scanout { mode: *mode, link, fb, pitch });
+        self.gp107_sample_scanout(fb, pitch, mode.vdisplay);
         Ok(())
+    }
+
+    /// Diagnostic: what the display engine reads. Notes 0x4c470420 the VRAM
+    /// address >> 8, then 0x4c470421 four words each at the start, the
+    /// middle row and the last row of the surface (via PRAMIN).
+    fn gp107_sample_scanout(&self, fb: u64, pitch: u32, height: u32) {
+        self.display_note(0x4c47_0420, (fb >> 8) as u32);
+        for row in [0, height / 2, height.saturating_sub(1)] {
+            for word in 0..4u64 {
+                let address = fb + u64::from(row) * u64::from(pitch) + word * 4 * 97;
+                self.display_note(0x4c47_0421, self.pramin_read32_checked(address).unwrap_or(0xdead_dead));
+            }
+        }
     }
 
     /// Detach SOR0 from head 0 and stop the head (an UPDATE with the SOR
