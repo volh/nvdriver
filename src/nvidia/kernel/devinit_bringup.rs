@@ -641,8 +641,16 @@ fn stage_devinit_dma(
     Ok((backing, mapping))
 }
 
+/// The Pascal chips whose Devinit preparation the original selects by chip HAL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PascalDevinit {
+    Gp104,
+    Gp107,
+}
+
 #[inline(never)]
 fn run_gp104_devinit(
+    chip: PascalDevinit,
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     workspace: &mut Workspace,
@@ -655,7 +663,11 @@ fn run_gp104_devinit(
         monotonic_timeout: true,
     };
     io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
-    if vbios_devinit::gp104_prepare_devinit(&mut io, false).is_err() {
+    let prepared = match chip {
+        PascalDevinit::Gp104 => vbios_devinit::gp104_prepare_devinit(&mut io, false),
+        PascalDevinit::Gp107 => vbios_devinit::gp107_prepare_devinit(&mut io),
+    };
+    if prepared.is_err() {
         return Err(-5);
     }
     let mut falcon = acr_unload::PmuFalcon {
@@ -746,6 +758,7 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
 /// The discrete GP104 first-open Devinit path verified on Tesla P4.
 #[inline(never)]
 fn gp104_cold_post(
+    chip: PascalDevinit,
     guard: &mut LockedGpuRegisters,
     firmware: &LoadedPack,
     prom: &[u8],
@@ -788,7 +801,7 @@ fn gp104_cold_post(
             code_dma.as_ref().ok_or(-5)?.1.address,
             data_dma.as_ref().ok_or(-5)?.1.address,
         );
-        run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor)
+        run_gp104_devinit(chip, guard, &pack, workspace, scratch.as_mut_slice(), &descriptor)
     })();
     if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
         for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
@@ -843,9 +856,133 @@ pub(crate) fn gp104_runtime_vram(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, prom.as_slice())?;
+        gp104_cold_post(PascalDevinit::Gp104, guard, firmware, prom.as_slice())?;
     } else {
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+}
+
+/// Run GP107 Devinit when the GPU is not POSTed, before the GP107 runtime reads
+/// the framebuffer size. The original's Devinit path binds the same GPU, MC,
+/// OBJBUS, PMU and Falcon callbacks for GP107 (chip HAL 0x21) as for GP104
+/// (0x1f) except the clock preparation, so this is the GP104 path with
+/// [`vbios_devinit::gp107_prepare_devinit`]. A POSTed GPU is left untouched.
+/// Returns whether Devinit ran.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp107_cold_post(
+    guard: &mut LockedGpuRegisters,
+    device: u16,
+    firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
+    rom: &Result<AcpiRom, i32>,
+) -> Result<bool, i32> {
+    const GTX_1050_TI_MAX_Q: u16 = 0x1c8c;
+    const NOTE_GP107_POST: u32 = 0x4c47_01f0;
+    const NOTE_GP107_POST_FAILED: u32 = 0x4c47_01f1;
+    const NOTE_GP107_ROM_BYTES: u32 = 0x4c47_01f2;
+    if device != GTX_1050_TI_MAX_Q {
+        return Ok(false);
+    }
+    let pci = guard.pci_token();
+    let progress = guard.devinit_progress().get();
+    let word = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP107_POST, word) };
+    if progress == DevinitProgress::DmaRetained {
+        return Err(-5);
+    }
+    let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
+    if posted && progress != DevinitProgress::LaunchIncomplete {
+        return Ok(false);
+    }
+    // Stage and errno of a failed step, for the bring-up log.
+    let failed = |stage: u32, error: i32| {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP107_POST_FAILED, stage << 16 | (error.unsigned_abs() & 0xffff)) };
+        error
+    };
+    let firmware = firmware
+        .as_ref()
+        .map_err(|e| match e {
+            crate::firmware_pack::Error::Request(status) => *status,
+            crate::firmware_pack::Error::Format(_) => -22,
+        })
+        .map_err(|e| failed(1, e))?;
+    // This board has no readable PROM; its VBIOS comes from ACPI _ROM.
+    let rom = rom.as_ref().map_err(|e| failed(2, *e))?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP107_ROM_BYTES, rom.bytes().len() as u32) };
+    gp104_cold_post(PascalDevinit::Gp107, guard, firmware, rom.bytes())
+        .map_err(|e| failed(3, e))?;
+    let word = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP107_POST, 0x8000_0000 | word) };
+    vbios_devinit::gp104_posted_vram_bytes(guard).ok_or_else(|| failed(4, -5))?;
+    Ok(true)
+}
+
+/// The board's legacy VBIOS image read through ACPI `_ROM`, in sleepable
+/// context before the register lock is taken.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct AcpiRom {
+    image: HeapBuf,
+    len: usize,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl AcpiRom {
+    const PAGE: usize = 0x1000;
+
+    /// Read the image whose PCIR names `device`. The legacy image of the GTX
+    /// 1050 Ti Max-Q is its whole ROM (last-image flag set).
+    #[inline(never)]
+    pub(crate) fn read(pci: *mut c_void, device: u16) -> Result<Self, i32> {
+        let mut header = HeapBuf::alloc(Self::PAGE).ok_or(-12)?;
+        Self::read_page(pci, 0, header.as_mut_slice())?;
+        let header = header.as_slice();
+        if header[..2] != [0x55, 0xaa] {
+            return Err(-22);
+        }
+        let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
+        let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
+        if pcir[..6] != *b"PCIR\xde\x10"
+            || u16::from_le_bytes([pcir[6], pcir[7]]) != device
+            || pcir[0x14] != 0
+        {
+            return Err(-95);
+        }
+        let len = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
+        if !(Self::PAGE..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&len) {
+            return Err(-22);
+        }
+        let mut image = HeapBuf::alloc(len.div_ceil(Self::PAGE) * Self::PAGE).ok_or(-12)?;
+        for (index, page) in image.as_mut_slice().chunks_mut(Self::PAGE).enumerate() {
+            let offset = index * Self::PAGE;
+            let want = (len - offset).min(Self::PAGE);
+            Self::read_page(pci, offset as u32, &mut page[..want])?;
+        }
+        Ok(Self { image, len })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.image.as_slice()[..self.len]
+    }
+
+    fn read_page(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_rom_acpi_read(
+                pci: *mut c_void,
+                offset: u32,
+                bytes: u32,
+                destination: *mut c_void,
+                status: *mut u32,
+            ) -> i32;
+        }
+        let mut status = u32::MAX;
+        let error = unsafe {
+            nv_rs_rom_acpi_read(pci, offset, bytes.len() as u32, bytes.as_mut_ptr().cast(), &mut status)
+        };
+        match (error, status) {
+            (0, 0) => Ok(()),
+            (0, _) => Err(-5),
+            (error, _) => Err(error),
+        }
+    }
 }

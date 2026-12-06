@@ -98,6 +98,10 @@ static bool gp107_mclk_switch = true;
 module_param(gp107_mclk_switch, bool, 0400);
 MODULE_PARM_DESC(gp107_mclk_switch, "Switch the GTX 1050 Ti Max-Q GDDR5 clock to P0 while GP107 clock control runs");
 bool nv_rs_gp107_mclk_switch(void) { return gp107_mclk_switch; }
+static bool gp107_cold_post = true;
+module_param(gp107_cold_post, bool, 0400);
+MODULE_PARM_DESC(gp107_cold_post, "Run VBIOS Devinit on the GTX 1050 Ti Max-Q when it is not POSTed");
+bool nv_rs_gp107_cold_post(void) { return gp107_cold_post; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

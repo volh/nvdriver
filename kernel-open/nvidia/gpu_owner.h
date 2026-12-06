@@ -77,6 +77,8 @@ bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
 bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
+bool nv_rs_gp107_mclk_switch(void);
+bool nv_rs_gp107_cold_post(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
 bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);

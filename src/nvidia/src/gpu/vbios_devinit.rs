@@ -96,14 +96,39 @@ pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {
 /// Single-GPU cold path in _nv000283rm before _nv000286rm. The clock
 /// constructor has run, and ClockManager+8a0 is still null at this stage.
 pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Result<(), NvStatus> {
-    // GPU+780 (_nv031068rm), then GPU+610 (_nv031273rm) for selector 2.
+    prepare_devinit_bus(io)?;
+    // _nv031059rm selects the empty GP104 MC+1b0 and ClockManager+378
+    // (_nv020721rm), which invokes ClockManager+380 (_nv020717rm).
+    reset_devinit_clocks(io)?;
+    if io.read32(0x2_05e4)? & 1 == 0 || gpu_4de4 {
+        io.write32(0xe9f8, 3)?;
+    }
+    Ok(())
+}
+
+/// The GP107 form of [`gp104_prepare_devinit`]. The original binds the same GPU
+/// (+610, +780), MC (+1b0) and PMU callbacks for chip HAL 0x21 as for GP104's
+/// 0x1f; only ClockManager+378 differs. GP107's `_nv020722rm` reads 0x205e4 first,
+/// runs ClockManager+380 (`_nv020717rm`) only when bit 0 is clear, and never
+/// writes 0xe9f8.
+pub fn gp107_prepare_devinit<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
+    prepare_devinit_bus(io)?;
+    if io.read32(0x2_05e4)? & 1 == 0 {
+        reset_devinit_clocks(io)?;
+    }
+    Ok(())
+}
+
+/// GPU+780 (_nv031068rm), then GPU+610 (_nv031273rm) for selector 2.
+fn prepare_devinit_bus<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
     io.write32(bus_stage::BUS_INTR_0, 0xe)?;
     io.write32(bus_stage::TIMEOUT_ADDRESS, 0)?;
     let posted = io.read32(REG_DEVINIT_COMPLETED)?;
-    io.write32(REG_DEVINIT_COMPLETED, posted & !DEVINIT_COMPLETED_BIT)?;
+    io.write32(REG_DEVINIT_COMPLETED, posted & !DEVINIT_COMPLETED_BIT)
+}
 
-    // _nv031059rm selects the empty GP104 MC+1b0 and ClockManager+378
-    // (_nv020721rm), which invokes ClockManager+380 (_nv020717rm).
+/// ClockManager+380 (_nv020717rm).
+fn reset_devinit_clocks<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
     io.write32(0x13_73f0, 1)?;
     io.write32(0x13_7380, 0)?;
     io.write32(0x13_7360, 3)?;
@@ -112,9 +137,6 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
     io.write32(0x13_7310, value)?;
     if divider & (1 << 27) != 0 {
         io.write32(0x13_7310, value & !(1 << 27))?;
-    }
-    if io.read32(0x2_05e4)? & 1 == 0 || gpu_4de4 {
-        io.write32(0xe9f8, 3)?;
     }
     Ok(())
 }
@@ -1232,6 +1254,18 @@ mod tests {
             let gpu_4de4 = fields.next().unwrap() == "1";
             let mut io = model("fail=", fields.next().unwrap(), "", &[]);
             gp104_prepare_devinit(&mut io, gpu_4de4).unwrap();
+            assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp107_devinit_preparation_matches_original() {
+        use crate::gpu::acr_load::tests::model;
+
+        for row in include_str!("../../../../tests/oracles/gp107-devinit-prepare.txt").lines() {
+            let mut fields = row.split('|');
+            let mut io = model("fail=", fields.next().unwrap(), "", &[]);
+            gp107_prepare_devinit(&mut io).unwrap();
             assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
         }
     }

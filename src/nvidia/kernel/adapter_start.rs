@@ -2522,6 +2522,7 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
+    gp107_cold_post_if_needed(lease, profile)?;
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         (
@@ -2562,6 +2563,36 @@ fn try_gp107_signed_runtime(
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
+}
+
+/// Run GP107 Devinit before the first framebuffer read when the GPU is not
+/// POSTed (after a cold boot or D3cold). The firmware pack is requested before
+/// the register lock is taken, as the generic Pascal start does.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp107_cold_post_if_needed(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_gp107_cold_post() -> bool;
+    }
+    if !unsafe { nv_rs_gp107_cold_post() } {
+        return Ok(());
+    }
+    let posted = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        nv_rs_core::gpu::vbios_devinit::gp104_posted(&mut guard)
+    };
+    if posted == Some(true) {
+        return Ok(());
+    }
+    let pci = lease.pci_token();
+    let device = lease.device()?;
+    let firmware = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    let rom = crate::devinit_bringup::AcpiRom::read(pci, device);
+    let mut guard = unsafe { lease.lock_register_io()? };
+    crate::devinit_bringup::gp107_cold_post(&mut guard, device, &firmware, &rom).map(|_| ())
 }
 
 #[inline(never)]

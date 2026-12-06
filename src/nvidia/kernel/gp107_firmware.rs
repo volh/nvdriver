@@ -2051,18 +2051,25 @@ impl PreparedFirmware {
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
         let pci = lease.pci_token();
-        let owner_lease = lease.try_clone().map_err(Fatal)?;
-        let reservation = FirmwareReservation::claim(pci).map_err(Fatal)?;
+        // Which early step failed, for the bring-up log.
+        let fatal = |stage: u32| {
+            move |error: i32| {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f3, stage << 16 | (error.unsigned_abs() & 0xffff)) };
+                Fatal(error)
+            }
+        };
+        let owner_lease = lease.try_clone().map_err(fatal(1))?;
+        let reservation = FirmwareReservation::claim(pci).map_err(fatal(2))?;
         let allocation =
-            ImageBuffer::allocate(core::mem::size_of::<ActiveAcrCycle>()).map_err(Fatal)?;
+            ImageBuffer::allocate(core::mem::size_of::<ActiveAcrCycle>()).map_err(fatal(3))?;
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
-        let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
+        let mut guard = unsafe { lease.lock_register_io() }.map_err(fatal(4))?;
         let pmu_baseline = if board.is_some() {
             Some(pmu::read_clock_state(&mut guard).map_err(|error| Fallback(pmu::errno(error)))?)
         } else {
             None
         };
-        let mut aperture = Aperture::open(&mut guard).map_err(Fatal)?;
+        let mut aperture = Aperture::open(&mut guard).map_err(fatal(5))?;
         let staged = core::mem::ManuallyDrop::new(ActiveAcrCycle::prepare(
             self,
             &mut aperture,
@@ -2089,7 +2096,14 @@ impl PreparedFirmware {
                 );
                 &mut *owner
             },
-            Err(error) => return aperture.close().map_err(Fatal).and(Err(*error)),
+            Err(error) => {
+                let code = match error {
+                    Fallback(code) => 0x8000 | (code.unsigned_abs() & 0x7fff),
+                    Fatal(code) => code.unsigned_abs() & 0x7fff,
+                };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f3, 6 << 16 | code) };
+                return aperture.close().map_err(Fatal).and(Err(*error));
+            }
         };
 
         let started = cycle.start(&mut aperture, graphics, board);
