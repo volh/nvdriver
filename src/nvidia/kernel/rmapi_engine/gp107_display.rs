@@ -1026,7 +1026,9 @@ impl LiveEngine {
         let raster = Raster::from_timing(&timing).ok_or((21, -22))?;
         self.display_note(0x4c47_0413, timing.clock_khz);
         self.display_note(0x4c47_0414, timing.hactive << 16 | timing.vactive);
-        let max_bw = u32::from(caps[1]).min(0x1e);
+        // HBR3 link training is untested on this board (Nouveau lost the
+        // Dell's 4K@100 at HBR3); stay at HBR2 or below.
+        let max_bw = u32::from(caps[1]).min(0x14);
         let lanes = u32::from(caps[2] & 0x1f);
         let ef = caps[2] & 0x80 != 0;
         let link = DpLink::choose(max_bw, lanes, ef, timing.clock_khz, 24).ok_or((22, -34))?;
@@ -1208,7 +1210,9 @@ impl LiveEngine {
             self.gp107_display_off(rom)?;
         }
         let caps = self.gp107_dp_prepare().map_err(|(_, e)| e)?;
-        let max_bw = u32::from(caps[1]).min(0x1e);
+        // HBR3 link training is untested on this board (Nouveau lost the
+        // Dell's 4K@100 at HBR3); stay at HBR2 or below.
+        let max_bw = u32::from(caps[1]).min(0x14);
         let lanes = u32::from(caps[2] & 0x1f);
         let link = DpLink::choose(max_bw, lanes, caps[2] & 0x80 != 0, timing.clock_khz, 24).ok_or(-34)?;
         self.gp107_dp_train(rom, &out, &caps, link).map_err(|(_, e)| e)?;

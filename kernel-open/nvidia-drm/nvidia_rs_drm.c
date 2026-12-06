@@ -2632,6 +2632,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						nv_conn->info.connected = conns[i].connected;
 						nv_conn->info.sor_index = conns[i].sor_index;
 						nv_conn->info.type = conns[i].type;
+						nv_conn->info.max_pixel_khz = conns[i].max_pixel_khz;
 						break;
 					}
 				}
@@ -2643,8 +2644,19 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 				       : connector_status_disconnected;
 }
 
+static enum drm_mode_status nv_rs_conn_mode_valid(struct drm_connector *connector,
+						   const struct drm_display_mode *mode)
+{
+	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+
+	if (nv_conn->info.max_pixel_khz && (u32)mode->clock > nv_conn->info.max_pixel_khz)
+		return MODE_CLOCK_HIGH;
+	return MODE_OK;
+}
+
 static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
 	.get_modes = nv_rs_conn_get_modes,
+	.mode_valid = nv_rs_conn_mode_valid,
 };
 
 static const struct drm_connector_funcs nv_rs_conn_funcs = {

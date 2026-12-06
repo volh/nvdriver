@@ -3271,10 +3271,11 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
     ))
 }
 
-/// GP107 scanout window: the first 128 MiB of the client VRAM heap, at BAR1 VA 32 MiB
-/// (USERD sits at 2 MiB). Fits the 256 MiB BAR1 aperture and one PDE0 page.
+/// GP107 scanout window: the first 192 MiB of the client VRAM heap, at BAR1 VA 32 MiB
+/// (USERD sits at 2 MiB). Room for three 4K frames plus cursors; fits the 256 MiB
+/// BAR1 aperture and one PDE0 page.
 const GP107_SCANOUT_BAR1_VA: u64 = 0x200_0000;
-const GP107_SCANOUT_BAR1_BYTES: u64 = 0x800_0000;
+const GP107_SCANOUT_BAR1_BYTES: u64 = 0xc00_0000;
 
 /// Allocates a contiguous VRAM scanout buffer for `nvidia_rs_modeset.ko` out of the
 /// authoritative `ControlNode.classes.memory` allocator so `FB_GET_INFO_V2` and CUDA/UVM

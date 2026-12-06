@@ -1140,6 +1140,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->sor_index = 0;
 		c->possible_heads = 1U;
 		c->type = NV_RS_KMS_CONN_DP;
+		/* nvidia_rs caps the GP107 link at HBR2 x4 (HBR3 training is
+		 * untested): about 720 MHz at 24 bpp, offered with margin. */
+		c->max_pixel_khz = 700000U;
 		c->connected = (nv_rs_modeset_gp107_connected(dev->gpu_id) & 1U) ? 1 : 0;
 		dev->has_physical_connectors = true;
 		*out_count = 1;

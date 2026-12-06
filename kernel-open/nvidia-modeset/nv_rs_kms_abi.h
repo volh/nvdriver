@@ -95,6 +95,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  pad;
+	u32 max_pixel_khz;    /* 0 = no limit; modes above it are not offered */
 };
 
 struct nv_rs_kms_mode_timings {
