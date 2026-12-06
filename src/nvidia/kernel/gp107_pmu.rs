@@ -68,13 +68,22 @@ pub(super) fn verify_clock_state(
     state: &[u32; 10],
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard)?;
-    for (actual, expected) in observed.iter().zip(state) {
+    let pci = guard.pci_token();
+    let mut result = Ok(());
+    for (index, (actual, expected)) in observed.iter().zip(state).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
-        if unsafe { core::ptr::read_volatile(actual) } != *expected {
-            return Err(INVALID_STATE);
+        let actual = unsafe { core::ptr::read_volatile(actual) };
+        if actual != *expected {
+            // Which word moved: index, then observed and expected values.
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_01fd, index as u32);
+                nv_rs_bringup_note(pci, 0x4c47_01fe, actual);
+                nv_rs_bringup_note(pci, 0x4c47_01ff, *expected);
+            }
+            result = Err(INVALID_STATE);
         }
     }
-    Ok(())
+    result
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -992,13 +1001,20 @@ impl Session {
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
-        if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || initial_uv < point.rail.minimum_uv
-            || initial_uv >= point.rail.target_uv
-            || initial.gpc_khz >= point.clocks.gpc_khz
-            || initial.xbar_khz > point.clocks.xbar_khz
-            || initial.sys_khz > point.clocks.sys_khz
-        {
+        // After nvidia_rs's own cold POST the rail sits at the VBIOS boot
+        // voltage, at or above the boost target. That rail already covers
+        // the boost clocks, so raise() then changes clocks only.
+        let failed = u32::from(initial_uv != BoardGroups::read_logic_voltage(io, transport)?)
+            | u32::from(initial_uv < point.rail.minimum_uv) << 1
+            | u32::from(initial.gpc_khz >= point.clocks.gpc_khz) << 2
+            | u32::from(initial.xbar_khz > point.clocks.xbar_khz) << 3
+            | u32::from(initial.sys_khz > point.clocks.sys_khz) << 4;
+        if failed != 0 {
+            // Which start condition failed, then the starting clocks.
+            io.note(0x4c47_02d1, failed);
+            io.note(0x4c47_02d2, initial.gpc_khz);
+            io.note(0x4c47_02d3, initial.xbar_khz);
+            io.note(0x4c47_02d4, initial.sys_khz);
             return Err(INVALID_STATE);
         }
         let baseline = OperatingPoint {
@@ -1009,6 +1025,8 @@ impl Session {
             },
         };
         if vid.expected_duty(initial_uv)? != duty {
+            io.note(0x4c47_02d1, 1 << 5);
+            io.note(0x4c47_02d5, duty);
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
@@ -1356,7 +1374,6 @@ impl ClockHardware {
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
             || actual_uv < self.peak.rail.minimum_uv
-            || actual_uv >= self.peak.rail.target_uv
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz
             || clocks.xbar_khz > self.peak.clocks.xbar_khz
             || clocks.sys_khz > self.peak.clocks.sys_khz
@@ -1371,16 +1388,22 @@ impl ClockHardware {
             },
         };
         io.note(0x4c47_01a6, duty);
-        self.voltage_changed = true;
+        // At or above the peak target the rail already covers the peak
+        // clocks: raise and later restore the clocks only.
+        let clocks_only = actual_uv >= self.peak.rail.target_uv;
+        io.note(0x4c47_02d0, u32::from(clocks_only));
+        self.voltage_changed = !clocks_only;
         let result = (|| {
-            let raised = BoardGroups::set_verified_voltage(
-                io,
-                transport,
-                &self.vid,
-                self.peak.rail,
-                packet,
-            )?;
-            io.note(0x4c47_01a7, raised);
+            if !clocks_only {
+                let raised = BoardGroups::set_verified_voltage(
+                    io,
+                    transport,
+                    &self.vid,
+                    self.peak.rail,
+                    packet,
+                )?;
+                io.note(0x4c47_01a7, raised);
+            }
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
