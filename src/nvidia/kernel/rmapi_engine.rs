@@ -3675,7 +3675,12 @@ impl LiveEngine {
         let valid = [0, last / 2, last].into_iter().all(|i| window.pte(i).is_some_and(|(a, w)| matches(a, w)))
             && (0..slots).all(|slot| window.directory(slot).is_some_and(|(o, w)| matches(window.table() + o, w)))
             && matches(instance + 0x208, window.limit());
-        let flushed = self.flush_pascal_bar1().and_then(|()| self.invalidate_pascal_bar1(binding.table));
+        // The BAR1 block bind latches the instance block (PDB and VA limit); writing the
+        // raised limit into instance memory alone leaves the old limit in force. Bind again.
+        let flushed = self
+            .flush_pascal_bar1()
+            .and_then(|()| self.rebind_pascal_bar1(binding.programmed_block))
+            .and_then(|()| self.invalidate_pascal_bar1(binding.table));
         unsafe {
             nv_rs_bringup_note(self.pci, 0x4c47_0430, (va >> 20) as u32);
             nv_rs_bringup_note(self.pci, 0x4c47_0431, (bytes >> 20) as u32);
@@ -3686,6 +3691,19 @@ impl LiveEngine {
             return Err(-5);
         }
         self.gp107_scanout_bar1 = Some((vram, bytes, va));
+        Ok(())
+    }
+
+    fn rebind_pascal_bar1(&self, bind: u32) -> Result<(), i32> {
+        use nv_rs_core::mmu::bar1_setup::BAR1_BLOCK;
+
+        if !self.wait_pascal_bar1_bind() {
+            return Err(-16);
+        }
+        self.write_pascal_register(u64::from(BAR1_BLOCK), bind)?;
+        if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind) {
+            return Err(-5);
+        }
         Ok(())
     }
 
