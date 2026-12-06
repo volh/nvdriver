@@ -495,6 +495,8 @@ pub struct LiveEngine {
     gp107_display_core_state: Option<(u64, u64, u64, u32)>,
     /// Display: what head 0 shows on DP-2 now.
     gp107_scanout: Option<gp107_display::Gp107Scanout>,
+    /// GP107 VBIOS read through ACPI, kept for display commits.
+    gp107_rom: Option<crate::devinit_bringup::AcpiRom>,
     gr_golden_words: KernelVec<u32>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
@@ -581,6 +583,7 @@ impl LiveEngine {
             gp107_graphics: None,
             gp107_display_core_state: None,
             gp107_scanout: None,
+            gp107_rom: None,
             gr_golden_words: KernelVec::new(),
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -2757,6 +2760,7 @@ impl LiveEngine {
             return Err(-16);
         }
         let mut drained = true;
+        self.gp107_rom = None;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();

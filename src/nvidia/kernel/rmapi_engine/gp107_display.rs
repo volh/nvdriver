@@ -22,6 +22,9 @@ const CORE_CHID: u32 = 0;
 
 const CORE_CTRL: u32 = 0x61_0490;
 const CORE_USER_PUT: u32 = 0x64_0000;
+const CORE_USER_GET: u32 = 0x64_0004;
+const PUSH_BYTES: u32 = 0x1000;
+const PUSH_JUMP: u32 = 1 << 29;
 
 // cl507d.h method offsets (EVO core channel).
 const UPDATE: u32 = 0x80;
@@ -124,7 +127,27 @@ impl LiveEngine {
     }
 
     /// Write `words` at the core channel's PUT and kick (`nv50_dmac_kick`).
+    /// When they would not fit before the last word of the 4 KiB push
+    /// buffer, jump back to its start first (Nouveau's `nv50_dmac_wind`:
+    /// wait for GET to leave 0 so that PUT never equals GET, then
+    /// `PUSH_JUMP(0)`, opcode 1 in bits 31:29).
     fn gp107_core_push(&self, push: u64, put: &mut u32, words: &[u32]) -> Result<(), i32> {
+        let bytes = words.len() as u32 * 4;
+        if bytes > PUSH_BYTES - 4 {
+            return Err(-22);
+        }
+        if *put + bytes > PUSH_BYTES - 4 {
+            let mut clock = LinuxClock;
+            let start = clock.monotonic_ns();
+            while self.reg(CORE_USER_GET)? == 0 {
+                if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+                    return Err(-110);
+                }
+                core::hint::spin_loop();
+            }
+            self.write_gp107_pramin_words(push + u64::from(*put), &[PUSH_JUMP])?;
+            *put = 0;
+        }
         self.write_gp107_pramin_words(push + u64::from(*put), words)?;
         *put += words.len() as u32 * 4;
         self.flush_pascal_bar1()?;
@@ -153,7 +176,7 @@ impl LiveEngine {
 
     fn gp107_display_core(&mut self) -> Result<(), (u32, i32)> {
         let inst = self.alloc_vram(INST_BYTES, INST_BYTES).ok_or((1, -12))?;
-        let push = self.alloc_vram(0x1000, 0x1000).ok_or((1, -12))?;
+        let push = self.alloc_vram(u64::from(PUSH_BYTES), 0x1000).ok_or((1, -12))?;
         let sync = self.alloc_vram(0x1000, 0x1000).ok_or((1, -12))?;
         self.display_note(0x4c47_03f1, (inst >> 12) as u32);
         for (base, bytes) in [(inst, INST_BYTES), (push, 0x1000), (sync, 0x1000)] {
@@ -1122,10 +1145,22 @@ impl LiveEngine {
 
     /// Show `fb` (pitch-linear A8R8G8B8 in VRAM) on DP-2 with `mode`, or turn
     /// the output off when `mode` is `None`. Same mode and link: flip only.
+    /// The VBIOS is read through ACPI once and kept (a `_ROM` read per flip
+    /// cost tens of ACPI calls).
     pub(crate) fn gp107_display_commit(&mut self, mode: Option<&Gp107DispMode>, fb: u64, pitch: u32) -> Result<(), i32> {
         self.gp107_display_ensure()?;
+        let rom = match self.gp107_rom.take() {
+            Some(rom) => rom,
+            None => crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c)?,
+        };
+        let result = self.gp107_display_commit_rom(rom.bytes(), mode, fb, pitch);
+        self.gp107_rom = Some(rom);
+        result
+    }
+
+    fn gp107_display_commit_rom(&mut self, rom: &[u8], mode: Option<&Gp107DispMode>, fb: u64, pitch: u32) -> Result<(), i32> {
         let Some(mode) = mode else {
-            return self.gp107_display_off();
+            return self.gp107_display_off(rom);
         };
         let timing = Timing {
             clock_khz: mode.pixel_clock_khz,
@@ -1142,8 +1177,6 @@ impl LiveEngine {
             interlaced: false,
         };
         let raster = Raster::from_timing(&timing).ok_or(-22)?;
-        let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c)?;
-        let rom = rom_buf.bytes();
         let out = dp_output(rom)?;
         if let Some(current) = self.gp107_scanout {
             if current.mode.pixel_clock_khz == mode.pixel_clock_khz
@@ -1165,7 +1198,7 @@ impl LiveEngine {
                 self.gp107_scanout = Some(Gp107Scanout { fb, pitch, ..current });
                 return Ok(());
             }
-            self.gp107_display_off()?;
+            self.gp107_display_off(rom)?;
         }
         let caps = self.gp107_dp_prepare().map_err(|(_, e)| e)?;
         let max_bw = u32::from(caps[1]).min(0x1e);
@@ -1194,12 +1227,10 @@ impl LiveEngine {
 
     /// Detach SOR0 from head 0 and stop the head (an UPDATE with the SOR
     /// owner cleared and the core surface dropped), then DisableLT.
-    fn gp107_display_off(&mut self) -> Result<(), i32> {
+    fn gp107_display_off(&mut self, rom: &[u8]) -> Result<(), i32> {
         let Some(current) = self.gp107_scanout.take() else {
             return Ok(());
         };
-        let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c)?;
-        let rom = rom_buf.bytes();
         let out = dp_output(rom)?;
         let timing = Timing {
             clock_khz: current.mode.pixel_clock_khz,
