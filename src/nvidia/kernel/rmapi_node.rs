@@ -3237,7 +3237,31 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
             is_turing_plus,
         ));
     }
-    let video = node.gpus.facts_mut(gpu_id)?.video?;
+    let facts = node.gpus.facts_mut(gpu_id)?;
+    let video = facts.video?;
+    let is_gp107 = (facts.boot0 >> 20) & 0x1ff == 0x137;
+    let bar1 = facts.bars.map_or(0, |b| b.bar1);
+    if is_gp107 && bar1 != 0 {
+        // GP107 maps only USERD into BAR1; dumb buffers need their own window
+        // (see LiveEngine::gp107_scanout_bar1_window). Buffers outside it get bar1_phys 0.
+        let mapped = unsafe {
+            (*ptr::addr_of_mut!(LIVE_ENGINES))
+                .by_gpu_mut(gpu_id)
+                .map_or(Err(-19), |e| {
+                    e.gp107_scanout_bar1_window(video.base, GP107_SCANOUT_BAR1_BYTES, GP107_SCANOUT_BAR1_VA)
+                })
+        };
+        if mapped.is_err() || video.base > GP107_SCANOUT_BAR1_VA {
+            return Some((video.base, video.last, 0, 0, false));
+        }
+        return Some((
+            video.base,
+            video.last,
+            bar1 + GP107_SCANOUT_BAR1_VA - video.base,
+            video.base + GP107_SCANOUT_BAR1_BYTES,
+            false,
+        ));
+    }
     Some((
         video.base,
         video.last,
@@ -3246,6 +3270,11 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
         is_turing_plus,
     ))
 }
+
+/// GP107 scanout window: the first 128 MiB of the client VRAM heap, at BAR1 VA 32 MiB
+/// (USERD sits at 2 MiB). Fits the 256 MiB BAR1 aperture and one PDE0 page.
+const GP107_SCANOUT_BAR1_VA: u64 = 0x200_0000;
+const GP107_SCANOUT_BAR1_BYTES: u64 = 0x800_0000;
 
 /// Allocates a contiguous VRAM scanout buffer for `nvidia_rs_modeset.ko` out of the
 /// authoritative `ControlNode.classes.memory` allocator so `FB_GET_INFO_V2` and CUDA/UVM

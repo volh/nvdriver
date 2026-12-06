@@ -449,6 +449,7 @@ pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
 struct PascalUserdBar1 {
     data: u64,
     bytes: u64,
+    table: u64,
     previous_block: u32,
     previous_userd: u32,
     programmed_block: u32,
@@ -464,6 +465,8 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    /// GP107 scanout window in BAR1: (VRAM base, bytes, BAR1 VA).
+    gp107_scanout_bar1: Option<(u64, u64, u64)>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -555,6 +558,7 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
+            gp107_scanout_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -3176,6 +3180,7 @@ impl LiveEngine {
         }
         self.flush_pascal_bar1()?;
         self.pascal_userd_bar1 = None;
+        self.gp107_scanout_bar1 = None;
         Ok(())
     }
 
@@ -3538,6 +3543,7 @@ impl LiveEngine {
         self.pascal_userd_bar1 = Some(PascalUserdBar1 {
             data,
             bytes,
+            table,
             previous_block: previous,
             previous_userd,
             programmed_block: bind,
@@ -3620,6 +3626,67 @@ impl LiveEngine {
                     .pte(page)
                     .is_some_and(|(offset, word)| matches(offset, word))
             })
+    }
+
+    /// Maps `bytes` of VRAM at `vram` one-to-one into BAR1 at VA `va`, in the page tables of
+    /// the USERD BAR1 binding, so that CPU writes through BAR1 (KMS dumb buffers) land in the
+    /// VRAM the display engine scans out. GP107 only maps USERD into BAR1 otherwise. Returns
+    /// the existing window if it is already mapped with the same layout.
+    pub(crate) fn gp107_scanout_bar1_window(&mut self, vram: u64, bytes: u64, va: u64) -> Result<(), i32> {
+        use mmu_v2_pascal::{Bar1VramSpan as Span, Bar1Window};
+
+        if self.gp107_scanout_bar1 == Some((vram, bytes, va)) {
+            return Ok(());
+        }
+        if self.gp107_scanout_bar1.is_some() {
+            return Err(-16);
+        }
+        let binding = self.pascal_userd_bar1.filter(|b| b.ready).ok_or(-19)?;
+        let mut aperture = 0;
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0 || va.checked_add(bytes).is_none_or(|end| end > aperture) {
+            return Err(-22);
+        }
+        let slots = bytes / Bar1Window::SLOT;
+        let cursor = self.vram_cursor;
+        let page_tables = self.alloc_vram(slots * Span::PAGE, Span::PAGE).ok_or(-12)?;
+        let Some(window) = Bar1Window::new(binding.table, page_tables, va, vram, bytes) else {
+            self.vram_cursor = cursor;
+            return Err(-22);
+        };
+        if let Err(error) = self.pramin_zero_pascal_checked(page_tables, slots * Span::PAGE) {
+            self.vram_cursor = cursor;
+            return Err(error);
+        }
+        for index in 0..bytes / Span::PAGE {
+            let (addr, word) = window.pte(index).ok_or(-22)?;
+            self.pramin_write64(addr, word);
+        }
+        for slot in 0..slots {
+            let (offset, word) = window.directory(slot).ok_or(-22)?;
+            self.pramin_write64(window.table() + offset, word);
+        }
+        let instance = binding.table + Span::TABLE_BYTES;
+        self.pramin_write64(instance + 0x208, window.limit());
+        let matches = |addr: u64, word: u64| {
+            self.pramin_read32_checked(addr) == Some(word as u32)
+                && self.pramin_read32_checked(addr + 4) == Some((word >> 32) as u32)
+        };
+        let last = bytes / Span::PAGE - 1;
+        let valid = [0, last / 2, last].into_iter().all(|i| window.pte(i).is_some_and(|(a, w)| matches(a, w)))
+            && (0..slots).all(|slot| window.directory(slot).is_some_and(|(o, w)| matches(window.table() + o, w)))
+            && matches(instance + 0x208, window.limit());
+        let flushed = self.flush_pascal_bar1().and_then(|()| self.invalidate_pascal_bar1(binding.table));
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_0430, (va >> 20) as u32);
+            nv_rs_bringup_note(self.pci, 0x4c47_0431, (bytes >> 20) as u32);
+            nv_rs_bringup_note(self.pci, 0x4c47_0432, u32::from(valid) | (flushed.err().unwrap_or(0) as u32) << 8);
+        }
+        flushed?;
+        if !valid {
+            return Err(-5);
+        }
+        self.gp107_scanout_bar1 = Some((vram, bytes, va));
+        Ok(())
     }
 
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {

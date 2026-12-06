@@ -864,6 +864,108 @@ pub mod mmu_v2_pascal {
         }
     }
 
+    /// A second BAR1 range in the same page tables as a [`Bar1VramSpan`]:
+    /// `bytes` of contiguous VRAM at `data`, mapped one-to-one at BAR1 VA
+    /// `va` with 4 KiB pages, one page table per 2 MiB slot (PDE0 dual entry
+    /// `va / 2 MiB`, small half). Used for GP107 scanout buffers that the CPU
+    /// writes through BAR1. The span's PDE3..PDE1 pages already reach the
+    /// single PDE0 page (512 MiB of VA); `va + bytes` must stay below it.
+    pub struct Bar1Window {
+        table: u64,
+        page_tables: u64,
+        va: u64,
+        data: u64,
+        bytes: u64,
+    }
+
+    impl Bar1Window {
+        pub const SLOT: u64 = 0x20_0000;
+        const PDE0_PAGE: u64 = 3 * Bar1VramSpan::PAGE;
+
+        /// `table` is the span's table base; `page_tables` holds
+        /// `bytes / SLOT` zeroed 4 KiB pages.
+        pub fn new(table: u64, page_tables: u64, va: u64, data: u64, bytes: u64) -> Option<Self> {
+            let aligned = (va | bytes) & (Self::SLOT - 1) == 0
+                && (page_tables | data) & (Bar1VramSpan::PAGE - 1) == 0;
+            if !aligned
+                || bytes == 0
+                || va < Bar1VramSpan::VA + Self::SLOT
+                || va.checked_add(bytes)? > 1 << 29
+            {
+                return None;
+            }
+            let pt_end = page_tables.checked_add(bytes / Self::SLOT * Bar1VramSpan::PAGE)?;
+            let data_end = data.checked_add(bytes)?;
+            if pt_end > 1 << 37 || data_end > 1 << 37 || (page_tables < data_end && data < pt_end) {
+                return None;
+            }
+            Some(Self {
+                table,
+                page_tables,
+                va,
+                data,
+                bytes,
+            })
+        }
+
+        pub fn slots(&self) -> u64 {
+            self.bytes / Self::SLOT
+        }
+
+        /// PDE0 dual entry for slot `slot`: (offset from the table base, word).
+        pub fn directory(&self, slot: u64) -> Option<(u64, u64)> {
+            if slot >= self.slots() {
+                return None;
+            }
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.page_tables + slot * Bar1VramSpan::PAGE,
+            });
+            let index = self.va / Self::SLOT + slot;
+            Some((Self::PDE0_PAGE + 16 * index + 8, dual[1]))
+        }
+
+        /// PTE `index` (4 KiB page within the window): (absolute VRAM address
+        /// of the entry, word). Same encoding as [`Bar1VramSpan::pte`].
+        pub fn pte(&self, index: u64) -> Option<(u64, u64)> {
+            if index >= self.bytes / Bar1VramSpan::PAGE {
+                return None;
+            }
+            let word = encode_pte(PteParams {
+                valid: true,
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: self.data + index * Bar1VramSpan::PAGE,
+                peer_id: 0,
+                comptagline: 0,
+                kind: 0,
+            });
+            let slot = index / (Self::SLOT / Bar1VramSpan::PAGE);
+            let entry = index % (Self::SLOT / Bar1VramSpan::PAGE);
+            Some((
+                self.page_tables + slot * Bar1VramSpan::PAGE + 8 * entry,
+                word & !(3 << 1),
+            ))
+        }
+
+        /// The BAR1 VA limit covering the window.
+        pub fn limit(&self) -> u64 {
+            self.va + self.bytes - 1
+        }
+
+        pub fn table(&self) -> u64 {
+            self.table
+        }
+    }
+
     /// Exact `_nv040762rm` (`gmmuFmtInitLevels_GP10X`): 6 levels covering 49-bit VA.
     pub const fn init_levels_gp10x() -> [LevelFmt; 6] {
         [
@@ -2516,5 +2618,38 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+}
+
+#[cfg(test)]
+mod bar1_window_tests {
+    use super::mmu_v2_pascal::{Bar1VramSpan, Bar1Window};
+
+    #[test]
+    fn window_pte_matches_span_encoding_and_layout() {
+        let table = 0xf0_0000_000u64 & !0xfff;
+        let span = Bar1VramSpan::new(table, 0xe000_0000, 0x1000).unwrap();
+        let window =
+            Bar1Window::new(table, 0xd000_0000, 0x200_0000, 0xc000_0000, 0x40_0000).unwrap();
+        assert_eq!(window.slots(), 2);
+        // Same PTE bits as the span for the same physical page.
+        let (_, span_word) = span.pte(0).unwrap();
+        let w2 = Bar1Window::new(table, 0xd000_0000, 0x200_0000, 0xe000_0000, 0x20_0000).unwrap();
+        assert_eq!(w2.pte(0).unwrap().1, span_word);
+        // PTE 512 is the first entry of the second page table.
+        assert_eq!(window.pte(512).unwrap().0, 0xd000_1000);
+        assert_eq!(window.pte(1).unwrap().0, 0xd000_0008);
+        // PDE0 index 16 for VA 32 MiB, small half at +8 of a 16-byte entry.
+        assert_eq!(window.directory(0).unwrap().0, 3 * 0x1000 + 16 * 16 + 8);
+        assert_eq!(window.directory(1).unwrap().0, 3 * 0x1000 + 16 * 17 + 8);
+        assert!(window.directory(2).is_none());
+        assert_eq!(window.limit(), 0x200_0000 + 0x40_0000 - 1);
+    }
+
+    #[test]
+    fn window_must_not_overlap_the_span_or_be_unaligned() {
+        assert!(Bar1Window::new(0x1000, 0x10_0000, 0x20_0000, 0x40_0000, 0x20_0000).is_none());
+        assert!(Bar1Window::new(0x1000, 0x10_0000, 0x200_0000, 0x40_0000, 0x10_0000).is_none());
+        assert!(Bar1Window::new(0x1000, 0x10_0000, 0x200_0000, 0x10_0000, 0x20_0000).is_none());
     }
 }
