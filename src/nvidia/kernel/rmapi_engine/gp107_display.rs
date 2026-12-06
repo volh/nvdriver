@@ -14,6 +14,10 @@
 use super::{nv_rs_bringup_note, LiveEngine};
 use crate::clock::LinuxClock;
 
+unsafe extern "C" {
+    fn nv_rs_os_sleep_us(microseconds: u32);
+}
+
 const INST_BYTES: u64 = 0x1_0000;
 const RAMHT_BITS: u32 = 9; // 0x1000 bytes / 8 = 0x200 entries
 const SYNC_CTXDMA_OFFSET: u32 = 0x1000; // first object after the RAMHT
@@ -934,7 +938,10 @@ impl LiveEngine {
             if clock.monotonic_ns().wrapping_sub(start) >= 3_000_000_000 {
                 return Ok(3);
             }
-            core::hint::spin_loop();
+            // An UPDATE completes at the next vblank (up to a frame); sleep
+            // instead of spinning. Commits run in process context (the ACPI
+            // VBIOS read on the same path sleeps too).
+            unsafe { nv_rs_os_sleep_us(100) };
         }
     }
 
