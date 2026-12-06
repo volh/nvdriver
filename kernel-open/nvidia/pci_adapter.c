@@ -637,6 +637,29 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
     mutex_unlock(&p->access);
     return error;
 }
+/* 8-bit BAR0 access, for the VGA ports at 0x601000 that display scripts use. */
+int nv_rs_pci_read8(struct nv_rs_pci *p, u64 offset, u8 *value)
+{
+    int error = 0;
+    if (!p || !value) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->length < 1 || offset > p->length - 1) error = -ERANGE;
+    else *value = readb(p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_write8(struct nv_rs_pci *p, u64 offset, u8 value)
+{
+    int error = 0;
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->length < 1 || offset > p->length - 1) error = -ERANGE;
+    else writeb(value, p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
 /* Direct bring-up only: map the first `bytes` of the BAR2 aperture (PCI
  * resource 3 on these GPUs). Uncached, not write-combined, so no flush is
  * needed after a store. The mapping is dropped by unmap or with the lease. */

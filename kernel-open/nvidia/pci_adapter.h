@@ -64,6 +64,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+int nv_rs_pci_read8(struct nv_rs_pci *pci, u64 offset, u8 *value);
+int nv_rs_pci_write8(struct nv_rs_pci *pci, u64 offset, u8 value);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
                                    u64 step_bytes, u64 flags, u32 count);
