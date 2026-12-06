@@ -3778,6 +3778,15 @@ impl LiveEngine {
         if self.arch_mode.has_pmc_engine_events() {
             self.arm_pgraph_irq();
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_gp107_display_probe() -> bool;
+            }
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107) && unsafe { nv_rs_gp107_display_probe() } {
+                self.gp107_display_bringup();
+            }
+        }
         Ok(())
     }
 
@@ -6589,6 +6598,9 @@ impl Engine for LiveEnginePool {
         }
     }
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+mod gp107_display;
 
 #[cfg(test)]
 mod tests {
