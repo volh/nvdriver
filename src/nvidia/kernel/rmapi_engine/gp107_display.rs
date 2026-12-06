@@ -448,10 +448,22 @@ impl LiveEngine {
     /// EDID base block over I2C-over-AUX (DDC address 0x50): offset write with
     /// MOT, 16-byte reads with MOT, then an address-only read to stop.
     fn edid_read(&self, out: &mut [u8; 128]) -> Result<(), i32> {
+        self.edid_read_block(0, out)?;
+        if out[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] {
+            return Err(-74);
+        }
+        Ok(())
+    }
+
+    /// One 128-byte EDID block at DDC offset `block * 128` (blocks 0 and 1).
+    fn edid_read_block(&self, block: u8, out: &mut [u8; 128]) -> Result<(), i32> {
         const I2C_WRITE_MOT: u32 = 0x4;
         const I2C_READ_MOT: u32 = 0x5;
         const I2C_READ: u32 = 0x1;
-        let mut offset = [0u8; 1];
+        if block > 1 {
+            return Err(-22);
+        }
+        let mut offset = [block.wrapping_mul(128)];
         let result = (|| {
             if self.aux_xfer(I2C_WRITE_MOT, 0x50, &mut offset)? != 0 {
                 return Err(-5);
@@ -468,11 +480,7 @@ impl LiveEngine {
             Ok(())
         })();
         let _ = self.aux_xfer(I2C_READ, 0x50, &mut []);
-        result?;
-        if out[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] {
-            return Err(-74);
-        }
-        Ok(())
+        result
     }
 
     fn run_script(&self, rom: &[u8], script: u16, dp_flags: u8) -> Result<(), i32> {
@@ -1083,12 +1091,33 @@ impl LiveEngine {
     }
 
     /// EDID base block of the DP-2 sink.
-    pub(crate) fn gp107_display_edid(&mut self, out: &mut [u8; 128]) -> Result<(), i32> {
+    /// EDID base block plus the first extension block if present; returns
+    /// the number of bytes (128 or 256).
+    pub(crate) fn gp107_display_edid(&mut self, out: &mut [u8; 256]) -> Result<usize, i32> {
         self.gp107_display_ensure()?;
-        let pad = DP2_AUX * 0x50;
-        self.display_mask(0xd970 + pad, 0xc003, 0x2)?;
-        self.display_mask(0xd97c + pad, 0x1, 0)?;
-        self.edid_read(out)
+        // Route, SOR power and sink D0 first: a hub coming out of power
+        // save may not pass DDC through otherwise. Note 0x4c47041e errno.
+        let result: Result<usize, i32> = (|| {
+            self.gp107_dp_prepare().map_err(|(_, e)| e)?;
+            let mut block = [0u8; 128];
+            self.edid_read(&mut block)?;
+            for (i, byte) in block.iter().enumerate() {
+                out[i] = core::hint::black_box(*byte);
+            }
+            if block[126] == 0 {
+                return Ok(128);
+            }
+            self.edid_read_block(1, &mut block)?;
+            for (i, byte) in block.iter().enumerate() {
+                out[128 + i] = core::hint::black_box(*byte);
+            }
+            Ok(256)
+        })();
+        match result {
+            Err(error) => self.display_note(0x4c47_041e, error.unsigned_abs()),
+            Ok(len) => self.display_note(0x4c47_041f, len as u32),
+        }
+        result
     }
 
     /// Show `fb` (pitch-linear A8R8G8B8 in VRAM) on DP-2 with `mode`, or turn

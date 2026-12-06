@@ -1201,11 +1201,12 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 	*out_len = 0;
 
 	if (dev->gp107) {
-		int rc = nv_rs_modeset_gp107_edid(dev->gpu_id, buf, buf_len);
+		int rc = buf_len >= 256 ? nv_rs_modeset_gp107_edid(dev->gpu_id, buf, buf_len) : -EINVAL;
 
-		if (rc == 0)
-			*out_len = 128;
-		return rc ? -ENODATA : 0;
+		if (rc < 128)
+			return -ENODATA;
+		*out_len = (u32)rc;
+		return 0;
 	}
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
