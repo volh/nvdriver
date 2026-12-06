@@ -41,6 +41,7 @@ const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 
 unsafe extern "C" {
     fn nv_rs_gp107_cold_fll_unlocked() -> bool;
+    fn nv_rs_gp107_release_to_d3cold() -> bool;
 }
 
 /// Diagnostic: GPC FLL 0 control (low 24 bits, step in the top byte) and
@@ -93,7 +94,11 @@ pub(super) fn verify_clock_state(
                 nv_rs_bringup_note(pci, 0x4c47_01fe, actual);
                 nv_rs_bringup_note(pci, 0x4c47_01ff, *expected);
             }
-            result = Err(INVALID_STATE);
+            // Words 2.. are FLL state; the GPU loses it in D3cold anyway.
+            // Voltage (words 0 and 1) stays strict.
+            if index < 2 || !unsafe { nv_rs_gp107_release_to_d3cold() } {
+                result = Err(INVALID_STATE);
+            }
         }
     }
     result

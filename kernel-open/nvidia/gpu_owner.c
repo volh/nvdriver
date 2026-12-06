@@ -114,6 +114,13 @@ static bool gp107_cold_fll_unlocked = true;
 module_param(gp107_cold_fll_unlocked, bool, 0400);
 MODULE_PARM_DESC(gp107_cold_fll_unlocked, "Let GP107 clock control start from FLLs in the cold-POST form (no bit-16 mode); the PMU's first request programs them (default on)");
 bool nv_rs_gp107_cold_fll_unlocked(void) { return gp107_cold_fll_unlocked; }
+/* The caller powers the GPU off (D3cold) right after unloading, so the next
+ * use starts from a cold POST: an FLL that did not return exactly to its
+ * cold-POST form at release is noted, not quarantined. Voltage stays strict. */
+static bool gp107_release_to_d3cold;
+module_param(gp107_release_to_d3cold, bool, 0400);
+MODULE_PARM_DESC(gp107_release_to_d3cold, "GP107: the GPU is powered off after unload; tolerate FLL differences at release (default off)");
+bool nv_rs_gp107_release_to_d3cold(void) { return gp107_release_to_d3cold; }
 static bool gp107_mclk_cold = true;
 module_param(gp107_mclk_cold, bool, 0400);
 MODULE_PARM_DESC(gp107_mclk_cold, "Replay stock's memory state init and first-open training, then switch MCLK, after nvidia_rs's own cold POST (default on)");
