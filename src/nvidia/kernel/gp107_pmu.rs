@@ -1182,9 +1182,10 @@ impl Session {
         unsafe extern "C" {
             fn nv_rs_gp107_mclk_cold() -> bool;
         }
-        // Experiment, default off: P0 training failed after the cold
-        // preparation (2026-12-06, FBP 0 status 0x0a), so a cold start
-        // keeps the POST memory clock unless gp107_mclk_cold is set.
+        // gp107_mclk_cold (default on): after nvidia_rs's own cold POST,
+        // replay stock's memory state init and first-open preparation, then
+        // switch. Without the state init P0 training failed (FBP 0 status
+        // 0x0a); with it 3/3 cold runs reached P0 (2026-12-06).
         let cold = up
             && unsafe { nv_rs_gp107_mclk_cold() }
             && gp107_mclk::p8_cold_entry(ctrl, refmpll, source);
@@ -1246,6 +1247,18 @@ impl Session {
             Step::Pairs(pairs) => {
                 for &(register, value) in pairs {
                     io.write_register(register, value)?;
+                    // 0x1100 self-clears; stock reads it back until 0
+                    // (trace 341117/341147/341186) before the next stage.
+                    if register == 0x1100 {
+                        let start = io.clock.monotonic_ns();
+                        while io.register(0x1100)? != 0 {
+                            if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                                io.note(0x4c47_02e9, value);
+                                return Err(pmu_ls_start::TIMEOUT);
+                            }
+                            unsafe { nv_rs_os_schedule_tick() };
+                        }
+                    }
                 }
                 Ok(())
             }

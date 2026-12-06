@@ -117,10 +117,11 @@ pub const fn p8_cold_entry(mpll_ctrl: u32, refmpll: u32, source: u32) -> bool {
     mpll_ctrl == P8_COLD_MPLL_CTRL && refmpll == P8_REFMPLL_COEFF && source == P8_MCLK_SOURCE
 }
 
-/// Stock's first-open preparation (trace 755787-757909), replayed after a cold POST:
-/// training-pattern RAM, `0x137300`, the initial P8 calibration script, the training check
+/// Stock's first-open preparation (trace 341074-341306, 755787-757909), replayed after a
+/// cold POST: memory state init, training-pattern RAM, `0x137300`, the initial P8 calibration script, the training check
 /// and the safe `0x9a04xx` set.
-pub const COLD_P8_PREPARE: [Step; 5] = [
+pub const COLD_P8_PREPARE: [Step; 6] = [
+    Step::Pairs(&STATE_INIT_MEMORY),
     Step::Pairs(&TRAINING_PATTERNS),
     W137300,
     Step::Seq(&SEQ_P8_INITIAL, 0x50),
@@ -857,4 +858,34 @@ pub const SEQ_P8_INITIAL: [u32; 140] = [
     0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120, 0x00050021,
     0x009a0830, 0x01271091, 0x009a0830, 0x00271091, 0x00030020, 0x00000000, 0x00000000, 0x00030021,
     0x009a0200, 0x028f9800, 0x00020016, 0x00000000,
+];
+/// Stock's memory state-init writes before any clock work, in order (trace lines
+/// 341074-341306: 0x9a0280, the two-stage interface block 341093-341219 with its
+/// 0x1100/0x9084 brackets, and 0x9a0584). Not run by nvidia_rs's cold POST.
+pub const STATE_INIT_MEMORY: [(u32, u32); 73] = [
+    (0x009a0280, 0x00000000), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x00984d98, 0x22222222), (0x00984d9c, 0x22222222), (0x00984da0, 0x22222222),
+    (0x00984da4, 0x22222222), (0x00984da8, 0x22222222), (0x00984dac, 0x22222222),
+    (0x00984d70, 0x00000000), (0x00984d74, 0x00000000), (0x00984d78, 0x00000000),
+    (0x00984d7c, 0x00000000), (0x00984d80, 0x00000000), (0x00984d84, 0x00000000),
+    (0x00984d88, 0x00000000), (0x00984d8c, 0x00000000), (0x00984d90, 0x00000000),
+    (0x00984d94, 0x00000000), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x009a08e0, 0x00000010), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x00984d98, 0x22222222), (0x00984d9c, 0x22222222), (0x00984da0, 0x22222222),
+    (0x00984da4, 0x22222222), (0x00984da8, 0x22222222), (0x00984dac, 0x22222222),
+    (0x00984d70, 0x00000000), (0x00984d74, 0x00000000), (0x00984d78, 0x00000000),
+    (0x00984d7c, 0x00000000), (0x00984d80, 0x00000000), (0x00984d84, 0x00000000),
+    (0x00984d88, 0x00000000), (0x00984d8c, 0x00000000), (0x00984d90, 0x00000000),
+    (0x00984d94, 0x00000000), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x009a08e0, 0x00000000), (0x009a065c, 0x00000010), (0x00001100, 0x0000000e),
+    (0x00009084, 0x00000000), (0x0098467c, 0xfff10000), (0x00984708, 0x00030002),
+    (0x009a070c, 0x00004848), (0x009006a0, 0x10101010), (0x009006a4, 0x10101010),
+    (0x009046a0, 0x10101010), (0x009046a4, 0x10101010), (0x009846a8, 0x0f0f0f0f),
+    (0x009846ac, 0x0f0f0f0f), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x009a065c, 0x00000020), (0x00001100, 0x0000000e), (0x00009084, 0x00000000),
+    (0x0098467c, 0xffff0000), (0x00984708, 0x00030550), (0x009a070c, 0x00004848),
+    (0x009006a0, 0x07070707), (0x009006a4, 0x07070707), (0x009046a0, 0x07070707),
+    (0x009046a4, 0x07070707), (0x009846a8, 0x03030303), (0x009846ac, 0x03030303),
+    (0x00001100, 0x0000000e), (0x00009084, 0x00000000), (0x009a065c, 0x00000000),
+    (0x009a0584, 0x04004000),
 ];
