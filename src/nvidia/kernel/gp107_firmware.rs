@@ -977,6 +977,31 @@ fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
     result
 }
 
+/// Log why the ACR cycle refused: both WPR ranges (in 4 KiB units) and
+/// VPR_INFO (0x100cd0) indices 0..3. Index selection only; restored after.
+#[inline(never)]
+fn note_protected_regions(guard: &mut LockedGpuRegisters, wpr: &[(u64, u64); 2]) {
+    const VPR_INFO: u32 = 0x10_0cd0;
+    let pci = guard.pci_token();
+    for (index, &(lo, hi)) in wpr.iter().enumerate() {
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_01f4 + 2 * index as u32, (lo >> 12) as u32);
+            nv_rs_bringup_note(pci, 0x4c47_01f5 + 2 * index as u32, (hi >> 12) as u32);
+        }
+    }
+    let Ok(original) = guard.read(VPR_INFO) else {
+        return;
+    };
+    for index in 0..4u32 {
+        let value = guard
+            .write(VPR_INFO, index)
+            .and_then(|()| guard.read(VPR_INFO))
+            .unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01f8 + index, value) };
+    }
+    let _ = guard.write(VPR_INFO, original & 0xf);
+}
+
 #[inline(never)]
 fn unload_protection(
     aperture: &mut Aperture<'_>,
@@ -2295,6 +2320,7 @@ impl ActiveAcrCycle {
             .iter()
             .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
         {
+            note_protected_regions(aperture.guard, &before);
             return Err(Gp107ClockRunError::Fatal(-16));
         }
         avoid_protected(aperture.guard, shadow, end)?;
