@@ -423,6 +423,9 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	/* GP107 (Pascal, EVO display): scanout through nvidia_rs's
+	 * nv_rs_modeset_gp107_* exports, head 0 on DP-2 only. */
+	bool gp107;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -859,9 +862,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 		if (rc == 0) {
+			dev->gp107 = ((dev->caps.boot0 >> 20) & 0x1ffU) == 0x137U;
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
-				kms_init_rm_display_session(dev);
+				/* No NvDisplay RM classes on Pascal. */
+				if (!dev->gp107)
+					kms_init_rm_display_session(dev);
+			}
+			if (dev->gp107) {
+				dev->caps.display_present = 1;
+				dev->num_heads = 1;
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -893,7 +903,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	}
 
 	/* Map NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm, CursorImm). */
-	if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
+	if (!dev->gp107 && dev->caps.display_present && dev->caps.bar0_phys != 0 &&
 	    dev->caps.bar0_size >= (NV_UDISP_NVDISP_CORE_BASE + 0x60000ULL)) {
 		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + NV_UDISP_NVDISP_CORE_BASE,
 					 0x60000UL);
@@ -1077,6 +1087,21 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
 
+	if (dev->gp107) {
+		struct nv_rs_kms_connector_info *c = &out_conns[0];
+
+		memset(c, 0, sizeof(*c));
+		c->dpy_id = 1U;
+		c->physical_index = 0;
+		c->sor_index = 0;
+		c->possible_heads = 1U;
+		c->type = NV_RS_KMS_CONN_DP;
+		c->connected = (nv_rs_modeset_gp107_connected(dev->gpu_id) & 1U) ? 1 : 0;
+		dev->has_physical_connectors = true;
+		*out_count = 1;
+		return 0;
+	}
+
 	if (dev->rm_disp_ready) {
 		struct nv0073_get_supported_params sup;
 		struct nv0073_get_connect_state_params conn;
@@ -1174,6 +1199,14 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev || !buf || !out_len || buf_len < 128)
 		return -EINVAL;
 	*out_len = 0;
+
+	if (dev->gp107) {
+		int rc = nv_rs_modeset_gp107_edid(dev->gpu_id, buf, buf_len);
+
+		if (rc == 0)
+			*out_len = 128;
+		return rc ? -ENODATA : 0;
+	}
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
 		edid = kzalloc(sizeof(*edid), GFP_KERNEL);
@@ -1752,9 +1785,52 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	}
 }
 
+/* GP107: head 0 -> DP-2 through nvidia_rs; VRAM pitch-linear surfaces only. */
+static void kms_gp107_commit_head(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	struct nv_rs_gp107_disp_mode mode;
+	const struct nv_rs_kms_memory *mem = commit->primary_mem;
+	int rc;
+
+	if (commit->head != 0)
+		return;
+	if (!commit->enable) {
+		rc = nv_rs_modeset_gp107_commit(dev->gpu_id, NULL, 0, 0);
+		if (rc)
+			pr_warn_ratelimited("nvidia_rs_modeset: GP107 display off failed (%d)\n", rc);
+		return;
+	}
+	if (!mem || !mem->is_vidmem || mem->block_linear || commit->fb_pitch == 0) {
+		pr_warn_ratelimited("nvidia_rs_modeset: GP107 scans out pitch-linear VRAM surfaces only\n");
+		return;
+	}
+	memset(&mode, 0, sizeof(mode));
+	mode.pixel_clock_khz = commit->mode.pixel_clock_khz;
+	mode.hdisplay = commit->mode.hdisplay;
+	mode.hsync_start = commit->mode.hsync_start;
+	mode.hsync_end = commit->mode.hsync_end;
+	mode.htotal = commit->mode.htotal;
+	mode.vdisplay = commit->mode.vdisplay;
+	mode.vsync_start = commit->mode.vsync_start;
+	mode.vsync_end = commit->mode.vsync_end;
+	mode.vtotal = commit->mode.vtotal;
+	/* DRM_MODE_FLAG_PHSYNC (bit 0), DRM_MODE_FLAG_PVSYNC (bit 2). */
+	mode.flags = (commit->mode.flags & 1U) | ((commit->mode.flags >> 1) & 2U);
+	rc = nv_rs_modeset_gp107_commit(dev->gpu_id, &mode,
+					mem->vram_offset + commit->fb_offset, commit->fb_pitch);
+	if (rc)
+		pr_warn_ratelimited("nvidia_rs_modeset: GP107 commit %ux%u@%ukHz failed (%d)\n",
+				    mode.hdisplay, mode.vdisplay, mode.pixel_clock_khz, rc);
+}
+
 static void kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			       const struct nv_rs_kms_head_commit *commit)
 {
+	if (dev->gp107) {
+		kms_gp107_commit_head(dev, commit);
+		return;
+	}
 	u32 head = commit->head;
 	u32 head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
 	u32 hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
