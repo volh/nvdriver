@@ -110,9 +110,9 @@ static int gp107_devinit_pcicfg;
 module_param(gp107_devinit_pcicfg, int, 0400);
 MODULE_PARM_DESC(gp107_devinit_pcicfg, "Diagnostic: config-space values applied before GP107 cold Devinit (bit 0 ROM BAR 0, 1 no-snoop off, 2 CLKREQ on, 3 LTR max); default 0");
 int nv_rs_gp107_devinit_pcicfg(void) { return gp107_devinit_pcicfg; }
-static bool gp107_cold_fll_unlocked;
+static bool gp107_cold_fll_unlocked = true;
 module_param(gp107_cold_fll_unlocked, bool, 0400);
-MODULE_PARM_DESC(gp107_cold_fll_unlocked, "Experiment: let GP107 clock control start from FLLs without the bit-16 mode (cold POST state); default off");
+MODULE_PARM_DESC(gp107_cold_fll_unlocked, "Let GP107 clock control start from FLLs in the cold-POST form (no bit-16 mode); the PMU's first request programs them (default on)");
 bool nv_rs_gp107_cold_fll_unlocked(void) { return gp107_cold_fll_unlocked; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;

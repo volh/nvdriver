@@ -86,7 +86,7 @@ pub(super) fn verify_clock_state(
     for (index, (actual, expected)) in observed.iter().zip(state).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
         let actual = unsafe { core::ptr::read_volatile(actual) };
-        if actual != *expected {
+        if actual != *expected && !pmu_took_over(index, actual, *expected, state) {
             // Which word moved: index, then observed and expected values.
             unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_01fd, index as u32);
@@ -97,6 +97,29 @@ pub(super) fn verify_clock_state(
         }
     }
     result
+}
+
+/// nvidia_rs policy, not stock behavior: after nvidia_rs's own cold POST an
+/// FLL reads control 0x1 and request mode 3 (0x3020030c). The PMU's first
+/// clock request switches it to the form a stock open leaves (control
+/// 0x00010001, request mode 1, 0x10200305), and it never returns to the POST
+/// form. Measured 2026-12-06: back at boot clocks after a cold-path session,
+/// all four FLLs read exactly the stock form at the baseline's coefficient.
+/// Count that as restored: control in the PMU form where the baseline had the
+/// POST form, and a request in mode 1 with the baseline's coefficient.
+fn pmu_took_over(index: usize, actual: u32, expected: u32, state: &[u32; 10]) -> bool {
+    if index < 2 {
+        return false;
+    }
+    let pair = 2 + (index - 2) / 2 * 2;
+    if state[pair] != 1 {
+        return false;
+    }
+    if index == pair {
+        return actual == FLL_LOCK_ENABLED;
+    }
+    let coefficient = |request: u32| (request >> 4) & 0x1ff;
+    coefficient(actual) == coefficient(expected) && (actual >> 2) & 3 == 1
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -623,9 +646,10 @@ impl BoardGroups {
             let request =
                 super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            // Experiment (gp107_cold_fll_unlocked, default off): accept an
-            // enabled FLL without bit 16, the state nvidia_rs's own cold
-            // POST leaves, so the first clock request reaches the PMU.
+            // gp107_cold_fll_unlocked (default on): accept an enabled FLL
+            // without bit 16, the state nvidia_rs's own cold POST leaves.
+            // The PMU's first clock request then programs it into the form
+            // a stock open leaves (cold-path run 2026-12-06: SM 1164 MHz).
             let required = if unsafe { nv_rs_gp107_cold_fll_unlocked() } {
                 1
             } else {
