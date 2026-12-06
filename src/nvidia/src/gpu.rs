@@ -83,6 +83,7 @@ pub mod gp106_wpr;
 pub mod gp107_acr;
 pub mod gp107_boost;
 pub mod gp107_clock_control;
+pub mod gp107_display_mode;
 pub mod gp107_clock_domains;
 pub mod gp107_clock_fll;
 pub mod gp107_clock_points;
