@@ -3042,6 +3042,11 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x1db8 => b"Tesla V100-SXM3-32GB",
         0x1d81 => b"NVIDIA TITAN V",
         0x1dba => b"Quadro GV100",
+        // [O] stock 580.196.07 nvidia-smi on a ThinkPad X1 Extreme (17aa:2267), 2026-12-05.
+        // Other 0x1c8c boards (non-Max-Q laptops) keep the generic string.
+        0x1c8c if gpu.pci_subsystem_id == 0x2267_17aa => {
+            b"NVIDIA GeForce GTX 1050 Ti with Max-Q Design"
+        }
         _ => {
             let arch = (gpu.boot0 >> 20) & 0x1ff;
             match arch {

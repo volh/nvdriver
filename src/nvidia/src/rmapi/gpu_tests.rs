@@ -8288,6 +8288,21 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     let snul = short.iter().position(|&b| b == 0).unwrap();
     assert_eq!(&short[..snul], b"GV11B");
 
+    // GTX 1050 Ti Max-Q (ThinkPad X1 Extreme) by name; another 0x1c8c board stays generic.
+    for (subsystem, want) in [
+        (
+            0x2267_17aau32,
+            &b"NVIDIA GeForce GTX 1050 Ti with Max-Q Design"[..],
+        ),
+        (0x1234_17aa, &b"NVIDIA Pascal GP10x"[..]),
+    ] {
+        let facts = GpuFacts::new(0x1370_00a1, 0x1c8c_10de, subsystem, 0xa1);
+        let mut name_params = [0u8; 132];
+        assert_eq!(gpu_name_string(&facts, &mut name_params), status::OK);
+        let nul = name_params[4..].iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&name_params[4..4 + nul], want);
+    }
+
     let mut regs = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
     regs[0] = 2;
     regs[1] = 3;
