@@ -452,6 +452,25 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+/* Set (1) or clear (0) PCI I/O-space decode; returns the previous state (0/1) or -errno. */
+int nv_rs_pci_io_decode(struct nv_rs_pci *p, bool enable)
+{
+    u16 command;
+    int error;
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto out; }
+    error = pci_read_config_word(p->pdev, PCI_COMMAND, &command);
+    if (error) { error = -EIO; goto out; }
+    if (!!(command & PCI_COMMAND_IO) != enable) {
+        u16 next = enable ? (command | PCI_COMMAND_IO) : (command & ~PCI_COMMAND_IO);
+        if (pci_write_config_word(p->pdev, PCI_COMMAND, next)) { error = -EIO; goto out; }
+    }
+    error = !!(command & PCI_COMMAND_IO);
+out:
+    mutex_unlock(&p->access);
+    return error;
+}
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;

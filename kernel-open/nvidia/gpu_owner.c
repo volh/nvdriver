@@ -102,6 +102,10 @@ static bool gp107_cold_post = true;
 module_param(gp107_cold_post, bool, 0400);
 MODULE_PARM_DESC(gp107_cold_post, "Run VBIOS Devinit on the GTX 1050 Ti Max-Q when it is not POSTed");
 bool nv_rs_gp107_cold_post(void) { return gp107_cold_post; }
+static int gp107_devinit_io = 1;
+module_param(gp107_devinit_io, int, 0400);
+MODULE_PARM_DESC(gp107_devinit_io, "PCI I/O decode for GP107 cold Devinit: 1 enable (default), 0 clear, 2 leave");
+int nv_rs_gp107_devinit_io(void) { return gp107_devinit_io; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

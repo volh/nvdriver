@@ -2592,6 +2592,17 @@ fn gp107_cold_post_if_needed(
     let device = lease.device()?;
     let firmware = unsafe { LoadedPack::request_legacy(pci, profile.id) };
     let rom = crate::devinit_bringup::AcpiRom::read(pci, device);
+    // Stock enables PCI I/O decode (pci_enable_device); nvidia_rs enables
+    // memory only. Record the previous state and apply the policy.
+    unsafe extern "C" {
+        fn nv_rs_gp107_devinit_io() -> i32;
+        fn nv_rs_pci_io_decode(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+    }
+    let policy = unsafe { nv_rs_gp107_devinit_io() };
+    if policy == 0 || policy == 1 {
+        let previous = unsafe { nv_rs_pci_io_decode(pci, policy == 1) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01fc, (policy as u32) << 16 | (previous as u32 & 0xffff)) };
+    }
     let mut guard = unsafe { lease.lock_register_io()? };
     crate::devinit_bringup::gp107_cold_post(&mut guard, device, &firmware, &rom).map(|_| ())
 }
