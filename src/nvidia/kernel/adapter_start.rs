@@ -2616,8 +2616,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let probed_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    } else {
+        None
+    };
+    let probed_vram_bytes = posted_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    });
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
