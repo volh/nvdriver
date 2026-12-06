@@ -698,6 +698,19 @@ fn run_gp104_devinit(
         });
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
+    if chip == PascalDevinit::Gp107 {
+        // PMU mailboxes and CPU control, the POST word, then the PREOS
+        // registers gp104_preos waits on, as 0x4c4702c0.. notes.
+        for (index, register) in [
+            0x10_a040u32, 0x10_a044, 0x10_a100, 0x2_240c, 0x1594, 0x1598, 0x1724, 0x1728,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = io.guard.read(register).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_02c0 + index as u32, value) };
+        }
+    }
     if !halted {
         io.guard.devinit_progress().set(DevinitProgress::DmaRetained);
         return Err(-5);
