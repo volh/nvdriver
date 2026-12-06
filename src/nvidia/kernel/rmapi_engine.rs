@@ -3794,7 +3794,11 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let (cursor, floor, _video_last) = if matches!(profile.id, ChipId::Gp107) {
+            nv_rs_core::mmu::vram::gp107_vram_window(vram_bytes)
+        } else {
+            nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes)
+        };
         self.vram_floor = floor;
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
         if graphics.is_some() && self.vram_cursor <= floor {

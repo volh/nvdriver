@@ -264,6 +264,23 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// [`legacy_vram_window`] for GP107 boards of at least 2 GiB: reserve `min(total / 8, 256 MiB)`
+/// instead of up to 512 MiB. The reserve holds the 128 MiB protected shadow region at the top
+/// and the driver's internal allocator below it. Measured on a 4 GiB GTX 1050 Ti Max-Q
+/// (2026-12-06): the allocator used about 7 MiB after a CUDA runtime served three llama.cpp
+/// processes (cursor 3961 MiB from 3968 MiB), so 128 MiB below the shadow region leaves room
+/// for its per-process growth. Same 48 MiB top guard as the legacy window.
+#[inline]
+pub const fn gp107_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    if vram_bytes < 2 * 1024 * 1024 * 1024 {
+        return legacy_vram_window(vram_bytes);
+    }
+    let reserved = 256 * 1024 * 1024;
+    let floor = vram_bytes - reserved;
+    let cursor = vram_bytes - 48 * 1024 * 1024;
+    (cursor, floor, floor - 1)
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -776,5 +793,25 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+
+        // GP107: 256 MiB reserve from 2 GiB up (2 GiB boards unchanged), legacy below.
+        assert_eq!(
+            gp107_vram_window(4096 << 20),
+            (
+                (4096 - 48) << 20,
+                (4096 - 256) << 20,
+                ((4096 - 256) << 20) - 1
+            )
+        );
+        assert_eq!(
+            gp107_vram_window(2048 << 20),
+            legacy_vram_window(2048 << 20)
+        );
+        assert_eq!(
+            gp107_vram_window(1024 << 20),
+            legacy_vram_window(1024 << 20)
+        );
+        // The protected shadow region (top 128 MiB) stays above the floor.
+        assert!(gp107_vram_window(4096 << 20).1 < (4096 - 128) << 20);
     }
 }

@@ -2126,7 +2126,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             graphics,
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+            if matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107) {
+                nv_rs_core::mmu::vram::gp107_vram_window(total_vram)
+            } else {
+                nv_rs_core::mmu::vram::legacy_vram_window(total_vram)
+            };
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
