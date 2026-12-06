@@ -94,6 +94,10 @@ bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
+static bool gp107_mclk_switch = true;
+module_param(gp107_mclk_switch, bool, 0400);
+MODULE_PARM_DESC(gp107_mclk_switch, "Switch the GTX 1050 Ti Max-Q GDDR5 clock to P0 while GP107 clock control runs");
+bool nv_rs_gp107_mclk_switch(void) { return gp107_mclk_switch; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_mclk, gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -835,6 +835,7 @@ pub(super) struct Session {
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
     reset_on_stop: bool,
+    mclk_high: bool,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -875,6 +876,7 @@ impl Session {
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
             reset_on_stop: false,
+            mclk_high: false,
         }
     }
 
@@ -935,7 +937,10 @@ impl Session {
         let result =
             Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut vfe_touched);
         match result {
-            Ok(clock) => Ok(clock),
+            Ok(clock) => {
+                self.mclk_high = Self::switch_mclk(&mut io, &mut self.transport, true).is_ok();
+                Ok(clock)
+            }
             Err(error) => {
                 let cleanup = if vfe_touched {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
@@ -1023,12 +1028,123 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        if self.mclk_high {
+            self.mclk_high = Self::switch_mclk(&mut io, &mut self.transport, false).is_err();
+        }
         clock
             .data()
             .hardware
             .restore(&mut io, &mut self.transport)
             .map_err(errno)?;
         BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)
+    }
+
+    #[inline(never)]
+    fn switch_mclk(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        up: bool,
+    ) -> Result<(), NvStatus> {
+        const NOTE_MCLK: u32 = 0x4c47_01e6;
+        unsafe extern "C" {
+            fn nv_rs_gp107_mclk_switch() -> bool;
+        }
+        if !unsafe { nv_rs_gp107_mclk_switch() }
+            || io.register(0x8_8000)?
+                != (u32::from(gp107_mclk::PCI_DEVICE_GTX_1050_TI_MAX_Q) << 16) | 0x10de
+        {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let ctrl = io.register(gp107_mclk::MPLL_CTRL)?;
+        let refmpll = io.register(gp107_mclk::REFMPLL_COEFF)?;
+        let source = io.register(gp107_mclk::MCLK_SOURCE)?;
+        let entry = if up {
+            gp107_mclk::p8_entry_ok(ctrl, refmpll, source)
+        } else {
+            gp107_mclk::p0_entry_ok(ctrl, source)
+        };
+        io.note(NOTE_MCLK, (u32::from(up) << 31) | (u32::from(entry) << 30) | (source << 24) | (ctrl & 0xff_ffff));
+        if !entry {
+            return Err(INVALID_STATE);
+        }
+        let steps: &[gp107_mclk::Step] = if up {
+            &gp107_mclk::UP_P8_TO_P0
+        } else {
+            &gp107_mclk::DOWN_P0_TO_P8
+        };
+        for (index, step) in steps.iter().enumerate() {
+            if let Err(status) = Self::run_mclk_step(io, transport, *step) {
+                io.note(NOTE_MCLK, 0x8000_0000 | ((index as u32) << 16) | (status.0 & 0xffff));
+                return Err(status);
+            }
+        }
+        let ctrl = io.register(gp107_mclk::MPLL_CTRL)?;
+        let source = io.register(gp107_mclk::MCLK_SOURCE)?;
+        io.note(NOTE_MCLK, (u32::from(up) << 31) | (source << 24) | (ctrl & 0xff_ffff));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_mclk_step(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        step: gp107_mclk::Step,
+    ) -> Result<(), NvStatus> {
+        use gp107_mclk::Step;
+        match step {
+            Step::Fbpa050(high_speed) => {
+                for fbp in 0..gp107_mclk::FBP_COUNT {
+                    let register = gp107_mclk::FBPA_050_BASE + fbp * gp107_mclk::FBP_STRIDE;
+                    let current = io.register(register)?;
+                    io.write_register(register, gp107_mclk::fbpa_050_rmw(current, high_speed))?;
+                }
+                Ok(())
+            }
+            Step::Pairs(pairs) => {
+                for &(register, value) in pairs {
+                    io.write_register(register, value)?;
+                }
+                Ok(())
+            }
+            Step::Write(register, value) => io.write_register(register, value),
+            Step::Seq(words, id) => Self::run_mclk_seq(io, transport, words, id),
+            Step::CheckTraining => {
+                for fbp in 0..gp107_mclk::FBP_COUNT {
+                    let status = io.register(gp107_mclk::TRAINING_STATUS_BASE + fbp * gp107_mclk::FBP_STRIDE)?;
+                    if status & gp107_mclk::TRAINING_STATUS_MASK != 0 {
+                        io.note(0x4c47_01e8, (fbp << 16) | (status & 0xffff));
+                        return Err(INVALID_STATE);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_mclk_seq(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        words: &[u32],
+        id: u32,
+    ) -> Result<(), NvStatus> {
+        use pmu_fbq::Io;
+        let byte_len = words.len() * 4;
+        if byte_len == 0 || byte_len > gp107_mclk::SEQ_MAX_BYTES {
+            return Err(INVALID_STATE);
+        }
+        for (index, word) in words.iter().enumerate() {
+            let offset = gp107_mclk::SEQ_SURFACE_OFFSET + (index * 4) as u32;
+            io.surface_write(offset, &word.to_le_bytes())?;
+        }
+        let mut rpc = gp107_mclk::build_seq_rpc(byte_len as u32);
+        let result = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
+        let status = result.unwrap_or_else(|status| status);
+        io.note(0x4c47_01e7, (id << 24) | (u32::from(rpc[4]) << 16) | (status.0 & 0xffff));
+        match result {
+            Ok(status) if status == NvStatus::OK => Ok(()),
+            Ok(status) | Err(status) => Err(status),
+        }
     }
 
     #[inline(never)]
