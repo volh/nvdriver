@@ -750,6 +750,32 @@ fn ied_scripts(rom: &[u8], khz: u32) -> Result<(u16, u16), i32> {
     Err(-2)
 }
 
+/// The IED output entry's own scripts for head 0 on DP-2: [0] (unused
+/// here), [1] OffInt1, [2] OffInt2 (`nvbios_outp_parse`).
+fn ied_output_scripts(rom: &[u8]) -> Result<[u16; 3], i32> {
+    let table = rom16(rom, bit_entry(rom, b'U')?)?;
+    let (hdr, len, cnt, sub) = (
+        usize::from(rom8(rom, table + 1)?),
+        usize::from(rom8(rom, table + 2)?),
+        usize::from(rom8(rom, table + 3)?),
+        usize::from(rom8(rom, table + 4)?),
+    );
+    let mask = 0x100 | (u32::from(DP2_LINK).trailing_zeros() + 1) << 6 | 1;
+    for index in 0..cnt {
+        let data = rom16(rom, table + hdr + index * len)?;
+        if data == 0 || rom16(rom, data)? as u16 != DP2_HASHT {
+            continue;
+        }
+        let entry_mask = rom16(rom, data + 2)? as u32 | (rom16(rom, data + 4)? as u32) << 16;
+        if entry_mask & mask != mask {
+            continue;
+        }
+        let third = if sub >= 0x0c { rom16(rom, data + 0x0a)? as u16 } else { 0 };
+        return Ok([rom16(rom, data + 6)? as u16, rom16(rom, data + 8)? as u16, third]);
+    }
+    Err(-2)
+}
+
 /// A mode set request: timing, link and the scanout surface.
 #[derive(Clone, Copy)]
 struct ModeRequest {
@@ -785,12 +811,25 @@ impl LiveEngine {
         })
     }
 
-    /// Supervisor stage work for one mode set on head 0 (nothing armed before).
+    /// Supervisor stage work for head 0 (`gf119_disp_super`): OffInt1/OffInt2
+    /// for an armed SOR0 (`nv50_disp_super_ied_off`), VPLL at 2.1, and at
+    /// 2.2/3.0 OnInt2/OnInt3 plus DP config when SOR0 is attached in the
+    /// assembly state (`nv50_disp_super_ior_asy`; `gf119_sor_state`: armed
+    /// 0x640200, assembly 0x660200, owner mask in bits 3:0).
     fn gp107_supervise(&self, rom: &[u8], dp_flags: u8, req: &ModeRequest, stage: u32, heads: u32) -> Result<(), i32> {
         let khz = req.timing.clock_khz;
+        let modeset = heads & 0x0000_1000 != 0;
+        let armed = self.reg(0x64_0200 + DP2_SOR * 0x20)? & 1 != 0;
+        let attaching = self.reg(0x66_0200 + DP2_SOR * 0x20)? & 1 != 0;
+        let ied = ied_output_scripts(rom)?;
         match stage {
+            1 if modeset && armed => self.run_script(rom, ied[1], dp_flags)?,
             2 => {
-                if heads & 0x0001_0000 != 0 {
+                if modeset && armed {
+                    self.run_script(rom, ied[2], dp_flags)?;
+                }
+                if heads & 0x0001_0000 != 0 && khz != 0 {
+                    // nv50_disp_super_2_1: independent of the output.
                     // 2.1: pixel clock (gf100_devinit_pll_set on VPLL0).
                     let limits = pll_limits(rom, VPLL0_KIND).ok_or(-2)?;
                     let pll = gt215_pll(&limits, khz).ok_or(-34)?;
@@ -800,7 +839,7 @@ impl LiveEngine {
                     self.write_pascal_register(u64::from(limits.register + 0x04), coeff)?;
                     self.write_pascal_register(u64::from(limits.register + 0x10), fraction)?;
                 }
-                if heads & 0x0000_1000 != 0 {
+                if modeset && attaching {
                     // 2.2: OnInt2, RG clock divider, DP config, SOR clock.
                     let (on2, _) = ied_scripts(rom, khz)?;
                     self.display_note(0x4c47_041d, u32::from(on2));
@@ -814,7 +853,7 @@ impl LiveEngine {
                     self.display_mask(0x61_2300 + DP2_SOR * 0x800, 0x707, 0)?;
                 }
             }
-            3 if heads & 0x0000_1000 != 0 => {
+            3 if modeset && attaching => {
                 let (_, on3) = ied_scripts(rom, khz)?;
                 self.run_script(rom, on3, dp_flags)?;
             }
@@ -976,5 +1015,168 @@ impl LiveEngine {
         self.flush_pascal_bar1().map_err(|e| (25, e))?;
         let req = ModeRequest { timing, raster, link, fb, pitch };
         self.gp107_set_mode(rom, out.flags, &req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent display for the KMS layer (nvidia_rs_modeset.ko): the engine and
+// core channel are brought up once and kept; commits mode-set DP-2 or flip
+// the scanout surface; disable detaches the SOR.
+
+/// A mode from the KMS layer (DRM display mode in kHz and pixels).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gp107DispMode {
+    pub pixel_clock_khz: u32,
+    pub hdisplay: u32,
+    pub hsync_start: u32,
+    pub hsync_end: u32,
+    pub htotal: u32,
+    pub vdisplay: u32,
+    pub vsync_start: u32,
+    pub vsync_end: u32,
+    pub vtotal: u32,
+    /// bit 0 positive hsync, bit 1 positive vsync.
+    pub flags: u32,
+}
+
+/// What is on screen now (head 0 on DP-2).
+#[derive(Clone, Copy)]
+pub(super) struct Gp107Scanout {
+    mode: Gp107DispMode,
+    link: DpLink,
+    fb: u64,
+    pitch: u32,
+}
+
+impl LiveEngine {
+    /// Bring the display engine and core channel up once (no teardown).
+    fn gp107_display_ensure(&mut self) -> Result<(), i32> {
+        if self.gp107_display_core_state.is_some() {
+            return Ok(());
+        }
+        self.gp107_display_core().map_err(|(step, error)| {
+            self.display_note(0x4c47_03f0, step << 24 | (error.unsigned_abs() & 0xffff));
+            error
+        })?;
+        // Context DMA over all of VRAM for scanout from any GEM buffer.
+        let usable = nv_rs_core::mmu::vram::read_usable_bytes(|reg| self.read_pci_checked(u64::from(reg)).ok_or(-5))?;
+        let (inst, ..) = self.gp107_display_core_state.ok_or(-19)?;
+        let object = [0x9, 0, ((usable - 1) >> 8) as u32, 0, 0, 0];
+        self.write_gp107_pramin_words(inst + u64::from(VRAM_CTXDMA_OFFSET), &object)?;
+        let slot = ramht_hash(CORE_CHID, VRAM_HANDLE);
+        let context = CORE_CHID << 27 | 1 | VRAM_CTXDMA_OFFSET << 9;
+        self.write_gp107_pramin_words(inst + u64::from(slot) * 8, &[VRAM_HANDLE, context])?;
+        self.flush_pascal_bar1()
+    }
+
+    /// Bit 0: a sink answers on DP-2 (AUX 6).
+    pub(crate) fn gp107_display_connected(&mut self) -> u32 {
+        if self.gp107_display_ensure().is_err() {
+            return 0;
+        }
+        let pad = DP2_AUX * 0x50;
+        if self.display_mask(0xd970 + pad, 0xc003, 0x2).is_err() || self.display_mask(0xd97c + pad, 0x1, 0).is_err() {
+            return 0;
+        }
+        u32::from(self.reg(0xd958 + pad).is_ok_and(|stat| stat & 0x1000_0000 != 0))
+    }
+
+    /// EDID base block of the DP-2 sink.
+    pub(crate) fn gp107_display_edid(&mut self, out: &mut [u8; 128]) -> Result<(), i32> {
+        self.gp107_display_ensure()?;
+        let pad = DP2_AUX * 0x50;
+        self.display_mask(0xd970 + pad, 0xc003, 0x2)?;
+        self.display_mask(0xd97c + pad, 0x1, 0)?;
+        self.edid_read(out)
+    }
+
+    /// Show `fb` (pitch-linear A8R8G8B8 in VRAM) on DP-2 with `mode`, or turn
+    /// the output off when `mode` is `None`. Same mode and link: flip only.
+    pub(crate) fn gp107_display_commit(&mut self, mode: Option<&Gp107DispMode>, fb: u64, pitch: u32) -> Result<(), i32> {
+        self.gp107_display_ensure()?;
+        let Some(mode) = mode else {
+            return self.gp107_display_off();
+        };
+        let timing = Timing {
+            clock_khz: mode.pixel_clock_khz,
+            hactive: mode.hdisplay,
+            hsync_start: mode.hsync_start,
+            hsync_end: mode.hsync_end,
+            htotal: mode.htotal,
+            vactive: mode.vdisplay,
+            vsync_start: mode.vsync_start,
+            vsync_end: mode.vsync_end,
+            vtotal: mode.vtotal,
+            hsync_positive: mode.flags & 1 != 0,
+            vsync_positive: mode.flags & 2 != 0,
+            interlaced: false,
+        };
+        let raster = Raster::from_timing(&timing).ok_or(-22)?;
+        let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c)?;
+        let rom = rom_buf.bytes();
+        let out = dp_output(rom)?;
+        if let Some(current) = self.gp107_scanout {
+            if current.mode.pixel_clock_khz == mode.pixel_clock_khz
+                && current.mode.hdisplay == mode.hdisplay
+                && current.mode.vdisplay == mode.vdisplay
+                && current.mode.htotal == mode.htotal
+                && current.mode.vtotal == mode.vtotal
+            {
+                let req = ModeRequest { timing, raster, link: current.link, fb, pitch };
+                let size = mode.hdisplay | mode.vdisplay << 16;
+                let surface = [
+                    method(0x460, 1), (fb >> 8) as u32,
+                    method(0x468, 4), size, (pitch >> 8) << 8 | 1 << 24, 0xcf << 8, VRAM_HANDLE,
+                ];
+                let outcome = self.gp107_core_update(rom, out.flags, &req, 6, &surface).map_err(|(_, e)| e)?;
+                if outcome != 1 {
+                    return Err(-5);
+                }
+                self.gp107_scanout = Some(Gp107Scanout { fb, pitch, ..current });
+                return Ok(());
+            }
+            self.gp107_display_off()?;
+        }
+        let caps = self.gp107_dp_prepare().map_err(|(_, e)| e)?;
+        let max_bw = u32::from(caps[1]).min(0x1e);
+        let lanes = u32::from(caps[2] & 0x1f);
+        let link = DpLink::choose(max_bw, lanes, caps[2] & 0x80 != 0, timing.clock_khz, 24).ok_or(-34)?;
+        self.gp107_dp_train(rom, &out, &caps, link).map_err(|(_, e)| e)?;
+        let req = ModeRequest { timing, raster, link, fb, pitch };
+        self.gp107_set_mode(rom, out.flags, &req).map_err(|(_, e)| e)?;
+        self.gp107_scanout = Some(Gp107Scanout { mode: *mode, link, fb, pitch });
+        Ok(())
+    }
+
+    /// Detach SOR0 from head 0 and stop the head (an UPDATE with the SOR
+    /// owner cleared and the core surface dropped), then DisableLT.
+    fn gp107_display_off(&mut self) -> Result<(), i32> {
+        let Some(current) = self.gp107_scanout.take() else {
+            return Ok(());
+        };
+        let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c)?;
+        let rom = rom_buf.bytes();
+        let out = dp_output(rom)?;
+        let timing = Timing {
+            clock_khz: current.mode.pixel_clock_khz,
+            hactive: current.mode.hdisplay,
+            hsync_start: current.mode.hsync_start,
+            hsync_end: current.mode.hsync_end,
+            htotal: current.mode.htotal,
+            vactive: current.mode.vdisplay,
+            vsync_start: current.mode.vsync_start,
+            vsync_end: current.mode.vsync_end,
+            vtotal: current.mode.vtotal,
+            hsync_positive: current.mode.flags & 1 != 0,
+            vsync_positive: current.mode.flags & 2 != 0,
+            interlaced: false,
+        };
+        let raster = Raster::from_timing(&timing).ok_or(-22)?;
+        let req = ModeRequest { timing, raster, link: current.link, fb: current.fb, pitch: current.pitch };
+        let off = [method(0x200, 1), 0, method(0x474, 1), 0];
+        let outcome = self.gp107_core_update(rom, out.flags, &req, 7, &off).map_err(|(_, e)| e)?;
+        let _ = self.run_script(rom, out.scripts[4], out.flags);
+        if outcome == 1 { Ok(()) } else { Err(-5) }
     }
 }

@@ -490,6 +490,8 @@ pub struct LiveEngine {
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// Display diagnostic: (instance memory, core pushbuffer, notifier, PUT).
     gp107_display_core_state: Option<(u64, u64, u64, u32)>,
+    /// Display: what head 0 shows on DP-2 now.
+    gp107_scanout: Option<gp107_display::Gp107Scanout>,
     gr_golden_words: KernelVec<u32>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
@@ -574,6 +576,7 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             gp107_graphics: None,
             gp107_display_core_state: None,
+            gp107_scanout: None,
             gr_golden_words: KernelVec::new(),
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
