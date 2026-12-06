@@ -139,10 +139,8 @@ impl LiveEngine {
     pub(super) fn gp107_display_bringup(&mut self) {
         if let Err((step, error)) = self.gp107_display_core() {
             self.display_note(0x4c47_03f0, step << 24 | (error.unsigned_abs() & 0xffff));
-        } else if let Some((inst, push, sync, mut put)) = self.gp107_display_core_state {
-            if self.gp107_display_link() {
-                self.gp107_display_modeset(inst, push, sync, &mut put);
-            }
+        } else {
+            self.gp107_display_show();
         }
         // Shut the core channel and engine interrupts down again
         // (`gf119_disp_core_fini`, `gf119_disp_fini`).
@@ -230,8 +228,7 @@ const DP2_LINK: u8 = 2; // link B
 const DP2_HASHT: u16 = 0x0006;
 const DP2_HASHM: u16 = 0x0f81;
 const DP2_CONNECTOR: u8 = 0x46;
-const LINK_BW: u8 = 0x14; // HBR2
-const LANES: u8 = 4;
+use nv_rs_core::gpu::gp107_display_mode::{gt215_pll, pll_limits, DpLink, Raster, Timing};
 
 fn rom8(rom: &[u8], at: usize) -> Result<u8, i32> {
     rom.get(at).copied().ok_or(-22)
@@ -357,9 +354,10 @@ impl LiveEngine {
         let base = DP2_AUX * 0x50;
         let (ctrl_reg, stat_reg) = (0xd954 + base, 0xd958 + base);
         let len = data.len() as u32;
-        if len == 0 || len > 16 {
+        if len > 16 {
             return Err(-22);
         }
+        let read = kind & 1 == 1;
         self.display_wait(ctrl_reg, 0x0701_0000, 0, 1)?;
         self.display_mask(ctrl_reg, 0x0070_0000, 0x0010_0000)?;
         let result = (|| {
@@ -368,7 +366,7 @@ impl LiveEngine {
                 return Err(-6);
             }
             self.display_mask(0xd968 + base, 0x0001_0000, 0)?;
-            if kind == 8 {
+            if !read && len != 0 {
                 for word in 0..4u32 {
                     let mut value = 0u32;
                     for byte in 0..4u32 {
@@ -380,7 +378,8 @@ impl LiveEngine {
                     self.write_pascal_register(u64::from(0xd930 + base + word * 4), value)?;
                 }
             }
-            let ctrl = (self.reg(ctrl_reg)? & !0x0001_f1ff) | kind << 12 | (len - 1);
+            let size = if len == 0 { 0x100 } else { len - 1 };
+            let ctrl = (self.reg(ctrl_reg)? & !0x0001_f1ff) | kind << 12 | size;
             self.write_pascal_register(u64::from(0xd950 + base), addr)?;
             let mut retries = 0;
             let stat = loop {
@@ -406,7 +405,7 @@ impl LiveEngine {
                 }
                 break stat;
             };
-            if kind == 9 {
+            if read && len != 0 {
                 for word in 0..4u32 {
                     let value = self.reg(0xd940 + base + word * 4)?;
                     for byte in 0..4u32 {
@@ -442,6 +441,36 @@ impl LiveEngine {
             if self.aux_xfer(8, addr + index as u32 * 16, &mut buf[..chunk.len()])? != 0 {
                 return Err(-5);
             }
+        }
+        Ok(())
+    }
+
+    /// EDID base block over I2C-over-AUX (DDC address 0x50): offset write with
+    /// MOT, 16-byte reads with MOT, then an address-only read to stop.
+    fn edid_read(&self, out: &mut [u8; 128]) -> Result<(), i32> {
+        const I2C_WRITE_MOT: u32 = 0x4;
+        const I2C_READ_MOT: u32 = 0x5;
+        const I2C_READ: u32 = 0x1;
+        let mut offset = [0u8; 1];
+        let result = (|| {
+            if self.aux_xfer(I2C_WRITE_MOT, 0x50, &mut offset)? != 0 {
+                return Err(-5);
+            }
+            for chunk in out.chunks_mut(16) {
+                let mut buf = [0u8; 16];
+                if self.aux_xfer(I2C_READ_MOT, 0x50, &mut buf)? != 0 {
+                    return Err(-5);
+                }
+                for (i, byte) in chunk.iter_mut().enumerate() {
+                    *byte = core::hint::black_box(buf[i]);
+                }
+            }
+            Ok(())
+        })();
+        let _ = self.aux_xfer(I2C_READ, 0x50, &mut []);
+        result?;
+        if out[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] {
+            return Err(-74);
         }
         Ok(())
     }
@@ -482,9 +511,9 @@ impl LiveEngine {
     }
 
     /// Apply the sink's requested swing/pre-emphasis (`nvkm_dp_train_drive`).
-    fn dp_drive(&self, rom: &[u8], out: &DpOut, stat: &[u8; 6], conf: &mut [u8; 4]) -> Result<(), i32> {
+    fn dp_drive(&self, rom: &[u8], out: &DpOut, lanes: u32, stat: &[u8; 6], conf: &mut [u8; 4]) -> Result<(), i32> {
         let loff = DP2_SOR * 0x800 + 0x80;
-        for lane in 0..usize::from(LANES) {
+        for lane in 0..lanes as usize {
             let adjust = (stat[4 + (lane >> 1)] >> ((lane & 1) * 4)) & 0xf;
             let (mut pre, mut swing) = ((adjust & 0x0c) >> 2, adjust & 0x03);
             let high_swing = 3 - pre;
@@ -510,7 +539,7 @@ impl LiveEngine {
             let pc_reg = self.reg(0x61_c13c + loff)? & !(0xff << shift);
             self.write_pascal_register(u64::from(0x61_c13c + loff), pc_reg)?;
         }
-        self.dpcd_write(0x103, &conf[..])
+        self.dpcd_write(0x103, &conf[..lanes as usize])
     }
 
     /// Training pattern on source and sink (`nvkm_dp_train_pattern`, link B).
@@ -533,43 +562,18 @@ impl LiveEngine {
         self.dpcd_write(0x102, &sink)
     }
 
-    /// Milestone 2c. Notes: 0x4c470400 step << 24 | errno on failure,
-    /// 0x4c470401 DPCD 0x000..0x003, 0x4c470402 CR tries << 16 | EQ tries,
-    /// 0x4c470403 final status 0x202..0x205, 0x4c470404 drive conf lanes 0..3,
-    /// 0x4c470405 script failures (script << 16 | code), 0x4c470406 result
-    /// (1 = trained).
-    #[inline(never)]
-    pub(super) fn gp107_display_link(&self) -> bool {
-        let result = self.gp107_display_link_inner();
-        match result {
-            Ok(()) => {
-                self.display_note(0x4c47_0406, 1);
-                true
-            }
-            Err((step, error)) => {
-                self.display_note(0x4c47_0400, step << 24 | (error.unsigned_abs() & 0xffff));
-                self.display_note(0x4c47_0406, 0);
-                false
-            }
-        }
-    }
-
-    fn gp107_display_link_inner(&self) -> Result<(), (u32, i32)> {
-        let rom = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c).map_err(|e| (1, e))?;
-        let rom = rom.bytes();
-        let out = dp_output(rom).map_err(|e| (2, e))?;
-        // Pad of AUX 6 in AUX mode (`gm200_i2c_pad_mode`).
+    /// Route the DP-2 pad to SOR0 link B, power SOR0, wait for the sink and
+    /// put it in D0 (`nvkm_outp_route`, `nv50_sor_power`, DP_SET_POWER).
+    /// Returns the sink's DPCD receiver capabilities. Notes 0x4c470407/8 the
+    /// route words before, 0x4c470409 caps read attempts, 0x4c470401 DPCD 0..3.
+    fn gp107_dp_prepare(&self) -> Result<[u8; 16], (u32, i32)> {
         let pad = DP2_AUX * 0x50;
         self.display_mask(0xd970 + pad, 0xc003, 0x2).map_err(|e| (3, e))?;
         self.display_mask(0xd97c + pad, 0x1, 0).map_err(|e| (3, e))?;
-        // Route the DP-2 pad (OR mask 0x1, link B only) to SOR0 link B
-        // (`nvkm_outp_route` -> `gm200_sor_route_set`: 0x612388 + OR * 0x100,
-        // low 5 bits = link << 4 | sor + 1). Old values in 0x4c470407/8.
         self.display_note(0x4c47_0407, self.reg(0x61_2308).unwrap_or(u32::MAX));
         self.display_note(0x4c47_0408, self.reg(0x61_2388).unwrap_or(u32::MAX));
         self.display_mask(0x61_2388, 0x1f, 1 << 4 | (DP2_SOR + 1)).map_err(|e| (4, e))?;
         self.sor_power_up(DP2_SOR).map_err(|e| (4, e))?;
-        // The sink may defer AUX for a while after the pad is routed.
         let mut caps = [0u8; 16];
         let mut attempts = 0u32;
         loop {
@@ -582,20 +586,24 @@ impl LiveEngine {
         }
         self.display_note(0x4c47_0409, attempts);
         self.display_note(0x4c47_0401, u32::from_le_bytes([caps[0], caps[1], caps[2], caps[3]]));
-        // Sink power D0 (DP_SET_POWER).
         let mut power = [0u8; 1];
         self.dpcd_read(0x600, &mut power).map_err(|e| (6, e))?;
         if power[0] & 7 != 1 {
             power[0] = (power[0] & !7) | 1;
             self.dpcd_write(0x600, &power).map_err(|e| (6, e))?;
         }
-        // nvkm_dp_train_init: spread script, then BeforeLinkTraining.
+        Ok(caps)
+    }
+
+    /// Train DP-2 at `link` (`nvkm_dp_train`). Notes: 0x4c470402 CR tries
+    /// << 16 | EQ tries, 0x4c470403 status 0x202..0x205, 0x4c470404 drive
+    /// conf, 0x4c470405 script failures.
+    fn gp107_dp_train(&self, rom: &[u8], out: &DpOut, caps: &[u8; 16], link: DpLink) -> Result<(), (u32, i32)> {
         let spread = if caps[3] & 1 != 0 { out.scripts[2] } else { out.scripts[3] };
         self.run_script(rom, spread, out.flags).map_err(|e| (7, e))?;
         self.run_script(rom, out.scripts[0], out.flags).map_err(|e| (8, e))?;
-        // Link-configuration script for HBR2 (DP table >= 3.0: 3-byte entries).
         let mut cmp = out.lnkcmp;
-        while cmp != 0 && LINK_BW < rom8(rom, cmp).map_err(|e| (9, e))? {
+        while cmp != 0 && link.bw < u32::from(rom8(rom, cmp).map_err(|e| (9, e))?) {
             cmp += 3;
         }
         if cmp != 0 {
@@ -604,28 +612,27 @@ impl LiveEngine {
         }
         let soff = DP2_SOR * 0x800;
         let loff = soff + 0x80;
-        // gf119_sor_dp_links (single stream, enhanced framing).
-        self.display_mask(0x61_2300 + soff, 0x007c_0000, u32::from(LINK_BW) << 18).map_err(|e| (10, e))?;
-        self.display_mask(0x61_c10c + loff, 0x401f_4000, ((1 << LANES) - 1) << 16 | 0x4000).map_err(|e| (10, e))?;
-        // g94_sor_dp_power.
-        self.display_mask(0x61_c130 + loff, 0xf, (1 << LANES) - 1).map_err(|e| (11, e))?;
+        let lane_mask = (1u32 << link.lanes) - 1;
+        let ef = if link.enhanced_framing { 0x4000 } else { 0 };
+        self.display_mask(0x61_2300 + soff, 0x007c_0000, link.bw << 18).map_err(|e| (10, e))?;
+        self.display_mask(0x61_c10c + loff, 0x401f_4000, lane_mask << 16 | ef).map_err(|e| (10, e))?;
+        self.display_mask(0x61_c130 + loff, 0xf, lane_mask).map_err(|e| (11, e))?;
         self.display_mask(0x61_c034 + soff, 0x8000_0000, 0x8000_0000).map_err(|e| (11, e))?;
         self.display_wait(0x61_c034 + soff, 0x8000_0000, 0, 2000).map_err(|e| (11, e))?;
-        // Sink link configuration.
-        self.dpcd_write(0x100, &[LINK_BW, LANES | 0x80]).map_err(|e| (12, e))?;
+        let lanes_set = link.lanes as u8 | if link.enhanced_framing { 0x80 } else { 0 };
+        self.dpcd_write(0x100, &[link.bw as u8, lanes_set]).map_err(|e| (12, e))?;
         let interval = u32::from(caps[0x0e] & 0x7f) * 4000;
         let mut stat = [0u8; 6];
         let mut conf = [0u8; 4];
-        // Clock recovery.
         self.dp_pattern(1).map_err(|e| (13, e))?;
         let mut cr_tries = 0;
         let mut voltage = conf[0] & 3;
         let cr_done = loop {
-            self.dp_drive(rom, &out, &stat, &mut conf).map_err(|e| (14, e))?;
+            self.dp_drive(rom, out, link.lanes, &stat, &mut conf).map_err(|e| (14, e))?;
             self.dp_sense(&mut stat, if interval != 0 { interval } else { 100 }).map_err(|e| (15, e))?;
             let mut done = true;
             let mut abort = false;
-            for lane in 0..usize::from(LANES) {
+            for lane in 0..link.lanes as usize {
                 if (stat[lane >> 1] >> ((lane & 1) * 4)) & 1 == 0 {
                     done = false;
                     abort = conf[lane] & 0x04 != 0;
@@ -648,12 +655,12 @@ impl LiveEngine {
             self.dp_pattern(if tps3 { 3 } else { 2 }).map_err(|e| (16, e))?;
             loop {
                 if eq_tries != 0 {
-                    self.dp_drive(rom, &out, &stat, &mut conf).map_err(|e| (17, e))?;
+                    self.dp_drive(rom, out, link.lanes, &stat, &mut conf).map_err(|e| (17, e))?;
                 }
                 self.dp_sense(&mut stat, if interval != 0 { interval } else { 400 }).map_err(|e| (18, e))?;
                 eq_done = stat[2] & 1 != 0;
                 let mut cr_ok = true;
-                for lane in 0..usize::from(LANES) {
+                for lane in 0..link.lanes as usize {
                     let state = (stat[lane >> 1] >> ((lane & 1) * 4)) & 0xf;
                     if state & 1 == 0 {
                         cr_ok = false;
@@ -678,15 +685,14 @@ impl LiveEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Milestone 2d: mode set on head 0 -> SOR0 link B (DP-2) at 2560x1440@60
-// from the monitor's EDID detailed timing (AOC Q32G1WG4: 241.50 MHz,
-// h 2560/48/32/160, v 1440/3/5/41, +h +v), scanning out a pitch-linear
-// A8R8G8B8 core surface. Methods: nouveau dispnv50 head907d/head917d/
-// core907d/sor907d (cl907d.h); supervisor: gf119_disp_super and
-// nv50_disp_super_2_1/2_2/3_0, nv50_disp_super_2_2_dp, gf119_sor_clock,
-// gf119_head_rgclk, gf100_devinit_pll_set with gt215_pll_calc on this
-// VBIOS's PLL table (VPLL0 0x614140, 27 MHz ref: P 6, M 2, N 106,
-// fN 0x1aab, checked offline).
+// Mode set on head 0 -> SOR0 link B (DP-2) from the monitor's preferred EDID
+// timing, scanning out a pitch-linear A8R8G8B8 core surface. Methods: nouveau
+// dispnv50 head907d/head917d/core907d/sor907d (cl907d.h/cl917d.h);
+// supervisor: gf119_disp_super, nv50_disp_super_2_1/2_2/3_0 and the IED
+// table lookup of nv50_disp_super_ied_on (bios/disp.c). Values from
+// nv_rs_core::gpu::gp107_display_mode (EDID, PLL table, DP math). The state
+// goes in five UPDATEs: timing, SOR attach, layer defaults, viewport, core
+// surface (one combined UPDATE raised exception 0x0a, 2026-12-06).
 
 unsafe extern "C" {
     fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -694,33 +700,72 @@ unsafe extern "C" {
 
 const VRAM_HANDLE: u32 = 0xf000_0001; // NV50_DISP_HANDLE_VRAM
 const VRAM_CTXDMA_OFFSET: u32 = 0x1020;
-const WIDTH: u32 = 2560;
-const HEIGHT: u32 = 1440;
-const PITCH: u32 = WIDTH * 4;
-const PIXEL_HZ: u32 = 241_500_000;
-// nv50_head_atomic_check_mode on the EDID timing.
-const H_TOTAL: u32 = 2720;
-const H_SYNC_END: u32 = 31;
-const H_BLANK_END: u32 = 111;
-const H_BLANK_START: u32 = 2671;
-const V_TOTAL: u32 = 1481;
-const V_SYNC_END: u32 = 4;
-const V_BLANK_END: u32 = 37;
-const V_BLANK_START: u32 = 1477;
-const DP_HBLANK_SYMBOLS: u32 = 336;
-const DP_VBLANK_SYMBOLS: u32 = 3150;
-const DP_WATERMARK: u32 = 20;
-const VPLL0: u32 = 0x61_4140;
-const VPLL0_COEFF: u32 = 6 << 16 | 106 << 8 | 2;
-const VPLL0_FRACTION: u32 = 0x1aab << 16;
-const ONINT2_SCRIPT: u16 = 0x5f71;
-const ONINT3_SCRIPT: u16 = 0x5e38;
+const DP_B: u32 = 9; // SOR protocol DP link B
+const VPLL0_KIND: u8 = 0x80;
+
+/// IED output scripts and the clock-indexed OnInt2/OnInt3 script for head 0
+/// on DP-2 (`nv50_disp_super_iedt`, `nvbios_ocfg_match`, `nvbios_oclk_match`).
+fn ied_scripts(rom: &[u8], khz: u32) -> Result<(u16, u16), i32> {
+    let table = rom16(rom, bit_entry(rom, b'U')?)?;
+    let (hdr, len, cnt, sub) = (
+        usize::from(rom8(rom, table + 1)?),
+        usize::from(rom8(rom, table + 2)?),
+        usize::from(rom8(rom, table + 3)?),
+        usize::from(rom8(rom, table + 4)?),
+    );
+    let mask = 0x100 | (u32::from(DP2_LINK).trailing_zeros() + 1) << 6 | 1; // head 0, ffs(link), OR mask
+    for index in 0..cnt {
+        let data = rom16(rom, table + hdr + index * len)?;
+        if data == 0 || rom16(rom, data)? as u16 != DP2_HASHT {
+            continue;
+        }
+        let entry_mask = rom16(rom, data + 2)? as u32 | (rom16(rom, data + 4)? as u32) << 16;
+        if entry_mask & mask != mask {
+            continue;
+        }
+        let ocfg_count = usize::from(rom8(rom, data + 5)?);
+        for o in 0..ocfg_count {
+            let ocfg = data + sub + o * 6;
+            let proto = rom8(rom, ocfg)?;
+            let flags = rom16(rom, ocfg + 1)?;
+            if (proto as u32 != DP_B && proto != 0xff) || flags & 0xff != 0 {
+                continue;
+            }
+            let clock_script = |list: usize| -> Result<u16, i32> {
+                let mut at = list;
+                for _ in 0..16 {
+                    if at == 0 {
+                        break;
+                    }
+                    if khz / 10 >= rom16(rom, at)? as u32 {
+                        return Ok(rom16(rom, at + 2)? as u16);
+                    }
+                    at += 4;
+                }
+                Ok(0)
+            };
+            return Ok((clock_script(rom16(rom, ocfg + 2)?)?, clock_script(rom16(rom, ocfg + 4)?)?));
+        }
+    }
+    Err(-2)
+}
+
+/// A mode set request: timing, link and the scanout surface.
+#[derive(Clone, Copy)]
+struct ModeRequest {
+    timing: Timing,
+    raster: Raster,
+    link: DpLink,
+    fb: u64,
+    pitch: u32,
+}
 
 impl LiveEngine {
-    /// Four horizontal bands: red, green, blue, white.
-    fn gp107_fill_pattern(&self, fb: u64) -> Result<(), i32> {
+    /// Fill `height` rows of `pitch` bytes at `fb` with four horizontal bands:
+    /// red, green, blue, white.
+    fn gp107_fill_pattern(&self, fb: u64, pitch: u32, height: u32) -> Result<(), i32> {
         const BANDS: [u32; 4] = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff];
-        let band_bytes = u64::from(PITCH) * u64::from(HEIGHT / 4);
+        let band_bytes = u64::from(pitch) * u64::from(height / 4);
         self.with_gp107_pramin(|| {
             for (band, color) in BANDS.iter().enumerate() {
                 let mut address = fb + band as u64 * band_bytes;
@@ -740,43 +785,150 @@ impl LiveEngine {
         })
     }
 
-    /// Supervisor stage work for this one mode set (nothing armed before).
-    fn gp107_supervise(&self, rom: &[u8], dp_flags: u8, stage: u32, heads: u32) -> Result<(), i32> {
+    /// Supervisor stage work for one mode set on head 0 (nothing armed before).
+    fn gp107_supervise(&self, rom: &[u8], dp_flags: u8, req: &ModeRequest, stage: u32, heads: u32) -> Result<(), i32> {
+        let khz = req.timing.clock_khz;
         match stage {
             2 => {
                 if heads & 0x0001_0000 != 0 {
-                    // 2.1: pixel clock (gf100_devinit_pll_set, VPLL).
-                    self.display_mask(VPLL0 + 0x0c, 0, 0x100)?;
-                    self.write_pascal_register(u64::from(VPLL0 + 0x04), VPLL0_COEFF)?;
-                    self.write_pascal_register(u64::from(VPLL0 + 0x10), VPLL0_FRACTION)?;
+                    // 2.1: pixel clock (gf100_devinit_pll_set on VPLL0).
+                    let limits = pll_limits(rom, VPLL0_KIND).ok_or(-2)?;
+                    let pll = gt215_pll(&limits, khz).ok_or(-34)?;
+                    let (coeff, fraction) = pll.words();
+                    self.display_note(0x4c47_041c, coeff);
+                    self.display_mask(limits.register + 0x0c, 0, 0x100)?;
+                    self.write_pascal_register(u64::from(limits.register + 0x04), coeff)?;
+                    self.write_pascal_register(u64::from(limits.register + 0x10), fraction)?;
                 }
                 if heads & 0x0000_1000 != 0 {
                     // 2.2: OnInt2, RG clock divider, DP config, SOR clock.
-                    self.run_script(rom, ONINT2_SCRIPT, dp_flags)?;
+                    let (on2, _) = ied_scripts(rom, khz)?;
+                    self.display_note(0x4c47_041d, u32::from(on2));
+                    self.run_script(rom, on2, dp_flags)?;
                     self.display_mask(0x61_2200, 0xf, 0)?;
-                    self.display_mask(0x61_6620, 0xffff, DP_HBLANK_SYMBOLS)?;
-                    self.display_mask(0x61_6624, 0x00ff_ffff, DP_VBLANK_SYMBOLS)?;
-                    self.display_mask(0x61_6610, 0x0800_003f, 0x0800_0000 | DP_WATERMARK)?;
+                    let (h, v) = req.link.blank_symbols(&req.raster, khz);
+                    self.display_mask(0x61_6620, 0xffff, h)?;
+                    self.display_mask(0x61_6624, 0x00ff_ffff, v)?;
+                    let watermark = req.link.watermark(khz, 24) & 0x3f;
+                    self.display_mask(0x61_6610, 0x0800_003f, 0x0800_0000 | watermark)?;
                     self.display_mask(0x61_2300 + DP2_SOR * 0x800, 0x707, 0)?;
                 }
             }
-            3 if heads & 0x0000_1000 != 0 => self.run_script(rom, ONINT3_SCRIPT, dp_flags)?,
+            3 if heads & 0x0000_1000 != 0 => {
+                let (_, on3) = ied_scripts(rom, khz)?;
+                self.run_script(rom, on3, dp_flags)?;
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// Milestone 2d. Notes: 0x4c470410 step << 24 | errno, 0x4c470411
-    /// framebuffer >> 8, 0x4c470412 stage << 24 | head mask (per supervisor),
-    /// 0x4c470413 completion notifier, 0x4c470414 SOR0 0x61c004 and
-    /// 0x4c470415 head 0 0x6101d4 snapshot after the mode set,
-    /// 0x4c470416 result (1 = all stages serviced and UPDATE completed).
+    /// Push `methods` plus an UPDATE with the completion notifier, service
+    /// supervisor stages until it completes. Returns 1 completed, 2
+    /// exception (acknowledged), 3 timeout. Notes 0x4c470412 group << 28 |
+    /// stage << 24 | head mask, 0x4c47041a/b exception reason and method.
+    fn gp107_core_update(&mut self, rom: &[u8], dp_flags: u8, req: &ModeRequest, group: u32, methods: &[u32]) -> Result<u32, (u32, i32)> {
+        let (_, push, sync, mut put) = self.gp107_display_core_state.ok_or((5, -19))?;
+        self.write_gp107_pramin_words(sync, &[0]).map_err(|e| (5, e))?;
+        self.gp107_core_push(push, &mut put, methods).map_err(|e| (6, e))?;
+        self.gp107_core_push(push, &mut put, &[method(SET_NOTIFIER_CONTROL, 1), NOTIFY_ENABLE, method(UPDATE, 2), 0, 0])
+            .map_err(|e| (6, e))?;
+        if let Some(state) = self.gp107_display_core_state.as_mut() {
+            state.3 = put;
+        }
+        let mut clock = LinuxClock;
+        let start = clock.monotonic_ns();
+        loop {
+            let pending = self.reg(0x61_00ac).map_err(|e| (7, e))? & 7;
+            if pending != 0 {
+                self.write_pascal_register(0x61_00ac, pending).map_err(|e| (7, e))?;
+                let heads = self.reg(0x61_01d4).map_err(|e| (7, e))?;
+                let stage = if pending & 1 != 0 { 1 } else if pending & 2 != 0 { 2 } else { 3 };
+                self.display_note(0x4c47_0412, group << 28 | stage << 24 | (heads & 0x00ff_ffff));
+                self.gp107_supervise(rom, dp_flags, req, stage, heads).map_err(|e| (8 + stage, e))?;
+                for head in 0..4u32 {
+                    self.write_pascal_register(u64::from(0x61_01d4 + head * 0x800), 0).map_err(|e| (7, e))?;
+                }
+                self.write_pascal_register(0x61_01d0, 0x8000_0000).map_err(|e| (7, e))?;
+            }
+            if self.pramin_read32_checked(sync).unwrap_or(0) & 1 != 0 {
+                return Ok(1);
+            }
+            if self.reg(0x61_0088).map_err(|e| (7, e))? & 2 != 0 {
+                self.display_note(0x4c47_041a, self.reg(0x61_11f8).unwrap_or(u32::MAX));
+                self.display_note(0x4c47_041b, self.reg(0x61_11f0).unwrap_or(u32::MAX));
+                self.write_pascal_register(0x61_009c, 1).map_err(|e| (7, e))?;
+                self.write_pascal_register(0x61_11f0, 0x9000_0000).map_err(|e| (7, e))?;
+                return Ok(2);
+            }
+            if clock.monotonic_ns().wrapping_sub(start) >= 3_000_000_000 {
+                return Ok(3);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Program head 0 -> SOR0 link B for `req` (five ordered UPDATEs).
+    /// Notes 0x4c470419 group << 24 | outcome.
+    fn gp107_set_mode(&mut self, rom: &[u8], dp_flags: u8, req: &ModeRequest) -> Result<(), (u32, i32)> {
+        let t = &req.timing;
+        let r = &req.raster;
+        let h = 0u32; // head 0 method offset (0x300 per head)
+        let resource = 5 << 6 | u32::from(!t.hsync_positive) << 3 | u32::from(!t.vsync_positive) << 4;
+        let hz = t.clock_khz * 1000;
+        let size = t.hactive | t.vactive << 16;
+        let timing: &[u32] = &[
+            method(0x404 + h, 2), resource, 0x31ec_6000,
+            method(0x410 + h, 6), 0,
+            r.h_total | r.v_total << 16,
+            r.h_sync_end | r.v_sync_end << 16,
+            r.h_blank_end | r.v_blank_end << 16,
+            r.h_blank_start | r.v_blank_start << 16,
+            1,
+            method(0x42c + h, 1), 0,
+            method(0x450 + h, 3), hz, 2 << 20, hz,
+        ];
+        let output: &[u32] = &[method(0x200, 1), 1 | DP_B << 8];
+        let layers: &[u32] = &[
+            method(0x448 + h, 1), 0,
+            method(0x45c + h, 1), 0,
+            method(0x480 + h, 1), 1 << 24 | 1 << 26,
+            method(0x48c + h, 1), 0,
+            method(0x4a0 + h, 1), 0,
+            method(0x4d0 + h, 2), 0, 1 << 8,
+        ];
+        let view: &[u32] = &[
+            method(0x494 + h, 2), 0, 0x400 << 8,
+            method(0x4b0 + h, 1), 0,
+            method(0x4b8 + h, 1), size,
+            method(0x4c0 + h, 3), size, size, size,
+        ];
+        let surface: &[u32] = &[
+            method(0x460 + h, 1), (req.fb >> 8) as u32,
+            method(0x468 + h, 4), size, (req.pitch >> 8) << 8 | 1 << 24, 0xcf << 8, VRAM_HANDLE,
+        ];
+        for (index, methods) in [timing, output, layers, view, surface].iter().enumerate() {
+            let group = index as u32 + 1;
+            let outcome = self.gp107_core_update(rom, dp_flags, req, group, methods)?;
+            self.display_note(0x4c47_0419, group << 24 | outcome);
+            if outcome != 1 {
+                return Err((12, -5));
+            }
+        }
+        Ok(())
+    }
+
+    /// Show a test pattern on DP-2 from the monitor's own data: prepare the
+    /// output, read the EDID, take the preferred timing, choose the link,
+    /// train, mode-set, hold 10 s. Notes: 0x4c470410 step << 24 | errno,
+    /// 0x4c470411 framebuffer >> 8, 0x4c470413 preferred pixel clock kHz,
+    /// 0x4c470414 hactive << 16 | vactive, 0x4c470415 link bw << 8 | lanes,
+    /// 0x4c470416 result (1 shown), 0x4c470406 link trained.
     #[inline(never)]
-    pub(super) fn gp107_display_modeset(&mut self, inst: u64, push: u64, sync: u64, put: &mut u32) {
-        match self.gp107_display_modeset_inner(inst, push, sync, put) {
+    pub(super) fn gp107_display_show(&mut self) {
+        match self.gp107_display_show_inner() {
             Ok(()) => {
                 self.display_note(0x4c47_0416, 1);
-                // Hold the picture so it can be seen.
                 ScriptIo { engine: self }.delay_us(10_000_000);
             }
             Err((step, error)) => {
@@ -786,109 +938,43 @@ impl LiveEngine {
         }
     }
 
-    fn gp107_display_modeset_inner(&mut self, inst: u64, push: u64, sync: u64, put: &mut u32) -> Result<(), (u32, i32)> {
+    fn gp107_display_show_inner(&mut self) -> Result<(), (u32, i32)> {
         let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c).map_err(|e| (1, e))?;
         let rom = rom_buf.bytes();
-        let flags = dp_output(rom).map_err(|e| (1, e))?.flags;
-        // Framebuffer and a context DMA spanning VRAM (NV50_DISP_HANDLE_VRAM).
-        let fb_bytes = u64::from(PITCH) * u64::from(HEIGHT);
-        let fb = self.alloc_vram(fb_bytes, 0x1_0000).ok_or((2, -12))?;
-        self.display_note(0x4c47_0411, (fb >> 8) as u32);
-        self.gp107_fill_pattern(fb).map_err(|e| (3, e))?;
-        // Limit the window to memory that exists (nouveau: ram_user - 1).
-        let object = [0x9, 0, ((fb + fb_bytes - 1) >> 8) as u32, 0, 0, 0];
-        self.write_gp107_pramin_words(inst + u64::from(VRAM_CTXDMA_OFFSET), &object).map_err(|e| (4, e))?;
-        let slot = ramht_hash(CORE_CHID, VRAM_HANDLE);
-        let context = CORE_CHID << 27 | 1 | VRAM_CTXDMA_OFFSET << 9;
-        self.write_gp107_pramin_words(inst + u64::from(slot) * 8, &[VRAM_HANDLE, context]).map_err(|e| (4, e))?;
-        self.flush_pascal_bar1().map_err(|e| (4, e))?;
-        // Core methods for head 0 / SOR0, in three cumulative groups, each
-        // followed by its own UPDATE, to find which state the engine
-        // rejects. Notes per group: 0x4c470419 group << 24 | outcome
-        // (1 completed, 2 exception) and, on exception, 0x4c47041a the
-        // reason word 0x6111f8 and 0x4c47041b the method word 0x6111f0.
-        let h = 0u32; // head 0 offset (0x300 per head)
-        let fb_lo = (fb >> 8) as u32;
-        let timing: &[u32] = &[
-            method(0x404 + h, 2), 5 << 6, 0x31ec_6000, // OUTPUT_RESOURCE (24 bpp, +h +v), SET_CONTROL
-            method(0x410 + h, 6), 0,
-            H_TOTAL | V_TOTAL << 16,
-            H_SYNC_END | V_SYNC_END << 16,
-            H_BLANK_END | V_BLANK_END << 16,
-            H_BLANK_START | V_BLANK_START << 16,
-            1, // VERT_BLANK2: YSTART 1, YEND 0 (progressive)
-            method(0x42c + h, 1), 0,
-            method(0x450 + h, 3), PIXEL_HZ, 2 << 20, PIXEL_HZ,
-        ];
-        let layers: &[u32] = &[
-            method(0x448 + h, 1), 0,
-            method(0x45c + h, 1), 0,
-            method(0x480 + h, 1), 1 << 24 | 1 << 26,
-            method(0x48c + h, 1), 0,
-            method(0x4a0 + h, 1), 0, // NV917D HEAD_SET_DITHER_CONTROL
-            method(0x4d0 + h, 2), 0, 1 << 8,
-        ];
-        let view: &[u32] = &[
-            method(0x494 + h, 2), 0, 0x400 << 8, // OUTPUT_SCALER, PROCAMP
-            method(0x4b0 + h, 1), 0,
-            method(0x4b8 + h, 1), WIDTH | HEIGHT << 16,
-            method(0x4c0 + h, 3), WIDTH | HEIGHT << 16, WIDTH | HEIGHT << 16, WIDTH | HEIGHT << 16,
-        ];
-        let surface: &[u32] = &[
-            method(0x460 + h, 1), fb_lo,
-            method(0x468 + h, 4), WIDTH | HEIGHT << 16, (PITCH >> 8) << 8 | 1 << 24, 0xcf << 8, VRAM_HANDLE,
-        ];
-        let output: &[u32] = &[method(0x200, 1), 1 | 9 << 8]; // SOR_SET_CONTROL(0): head 0, DP_B
-        let mut serviced = 0u32;
-        let mut failed = false;
-        for (group, methods) in [timing, output, layers, view, surface].iter().enumerate() {
-            let group = group as u32 + 1;
-            self.write_gp107_pramin_words(sync, &[0]).map_err(|e| (5, e))?;
-            self.gp107_core_push(push, put, methods).map_err(|e| (6, e))?;
-            self.gp107_core_push(push, put, &[method(SET_NOTIFIER_CONTROL, 1), NOTIFY_ENABLE, method(UPDATE, 2), 0, 0])
-                .map_err(|e| (6, e))?;
-            let mut clock = LinuxClock;
-            let start = clock.monotonic_ns();
-            let outcome = loop {
-                let pending = self.reg(0x61_00ac).map_err(|e| (7, e))? & 7;
-                if pending != 0 {
-                    self.write_pascal_register(0x61_00ac, pending).map_err(|e| (7, e))?;
-                    let heads = self.reg(0x61_01d4).map_err(|e| (7, e))?;
-                    let stage = if pending & 1 != 0 { 1 } else if pending & 2 != 0 { 2 } else { 3 };
-                    self.display_note(0x4c47_0412, group << 28 | stage << 24 | (heads & 0x00ff_ffff));
-                    self.gp107_supervise(rom, flags, stage, heads).map_err(|e| (8 + stage, e))?;
-                    for head in 0..4u32 {
-                        self.write_pascal_register(u64::from(0x61_01d4 + head * 0x800), 0).map_err(|e| (7, e))?;
-                    }
-                    self.write_pascal_register(0x61_01d0, 0x8000_0000).map_err(|e| (7, e))?;
-                    serviced |= 1 << stage;
-                }
-                if self.pramin_read32_checked(sync).unwrap_or(0) & 1 != 0 {
-                    break 1;
-                }
-                if self.reg(0x61_0088).map_err(|e| (7, e))? & 2 != 0 {
-                    self.display_note(0x4c47_041a, self.reg(0x61_11f8).unwrap_or(u32::MAX));
-                    self.display_note(0x4c47_041b, self.reg(0x61_11f0).unwrap_or(u32::MAX));
-                    // gp102_disp_intr_error: acknowledge and let the channel go on.
-                    self.write_pascal_register(0x61_009c, 1).map_err(|e| (7, e))?;
-                    self.write_pascal_register(0x61_11f0, 0x9000_0000).map_err(|e| (7, e))?;
-                    break 2;
-                }
-                if clock.monotonic_ns().wrapping_sub(start) >= 3_000_000_000 {
-                    break 3;
-                }
-                core::hint::spin_loop();
-            };
-            self.display_note(0x4c47_0419, group << 24 | outcome);
-            if outcome != 1 {
-                failed = true;
+        let out = dp_output(rom).map_err(|e| (2, e))?;
+        let caps = self.gp107_dp_prepare()?;
+        let mut edid = [0u8; 128];
+        self.edid_read(&mut edid).map_err(|e| (20, e))?;
+        let timing = Timing::preferred(&edid).ok_or((21, -22))?;
+        let raster = Raster::from_timing(&timing).ok_or((21, -22))?;
+        self.display_note(0x4c47_0413, timing.clock_khz);
+        self.display_note(0x4c47_0414, timing.hactive << 16 | timing.vactive);
+        let max_bw = u32::from(caps[1]).min(0x1e);
+        let lanes = u32::from(caps[2] & 0x1f);
+        let ef = caps[2] & 0x80 != 0;
+        let link = DpLink::choose(max_bw, lanes, ef, timing.clock_khz, 24).ok_or((22, -34))?;
+        self.display_note(0x4c47_0415, link.bw << 8 | link.lanes);
+        match self.gp107_dp_train(rom, &out, &caps, link) {
+            Ok(()) => self.display_note(0x4c47_0406, 1),
+            Err(error) => {
+                self.display_note(0x4c47_0406, 0);
+                return Err(error);
             }
         }
-        if failed {
-            return Err((12, -5));
-        }
-        self.display_note(0x4c47_0414, self.reg(0x61_c004).unwrap_or(u32::MAX));
-        self.display_note(0x4c47_0415, serviced);
-        Ok(())
+        let pitch = (timing.hactive * 4 + 0xff) & !0xff;
+        let fb_bytes = u64::from(pitch) * u64::from(timing.vactive);
+        let fb = self.alloc_vram(fb_bytes, 0x1_0000).ok_or((23, -12))?;
+        self.display_note(0x4c47_0411, (fb >> 8) as u32);
+        self.gp107_fill_pattern(fb, pitch, timing.vactive).map_err(|e| (24, e))?;
+        // Context DMA over VRAM up to the end of the framebuffer.
+        let (inst, ..) = self.gp107_display_core_state.ok_or((25, -19))?;
+        let object = [0x9, 0, ((fb + fb_bytes - 1) >> 8) as u32, 0, 0, 0];
+        self.write_gp107_pramin_words(inst + u64::from(VRAM_CTXDMA_OFFSET), &object).map_err(|e| (25, e))?;
+        let slot = ramht_hash(CORE_CHID, VRAM_HANDLE);
+        let context = CORE_CHID << 27 | 1 | VRAM_CTXDMA_OFFSET << 9;
+        self.write_gp107_pramin_words(inst + u64::from(slot) * 8, &[VRAM_HANDLE, context]).map_err(|e| (25, e))?;
+        self.flush_pascal_bar1().map_err(|e| (25, e))?;
+        let req = ModeRequest { timing, raster, link, fb, pitch };
+        self.gp107_set_mode(rom, out.flags, &req)
     }
 }

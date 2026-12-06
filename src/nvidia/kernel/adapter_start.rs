@@ -2582,7 +2582,6 @@ fn try_gp107_signed_runtime(
 /// POSTed (after a cold boot or D3cold). The firmware pack is requested before
 /// the register lock is taken, as the generic Pascal start does.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 /// KernelBif no-snoop setup. Stock's `_nv039179rm` calls KernelBif slot
 /// +0x1c8 (`_nv039129rm`), which read-modify-writes bit 11 of 0x88080, the
 /// GPU's register copy of PCIe Device Control. Stock enables no-snoop only
@@ -2607,6 +2606,7 @@ fn gp107_disable_no_snoop(lease: &GpuLease) -> Result<(), i32> {
     Ok(())
 }
 
+#[inline(never)]
 fn gp107_cold_post_if_needed(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
