@@ -106,6 +106,10 @@ static int gp107_devinit_io = 1;
 module_param(gp107_devinit_io, int, 0400);
 MODULE_PARM_DESC(gp107_devinit_io, "PCI I/O decode for GP107 cold Devinit: 1 enable (default), 0 clear, 2 leave");
 int nv_rs_gp107_devinit_io(void) { return gp107_devinit_io; }
+static int gp107_devinit_pcicfg;
+module_param(gp107_devinit_pcicfg, int, 0400);
+MODULE_PARM_DESC(gp107_devinit_pcicfg, "Diagnostic: config-space values applied before GP107 cold Devinit (bit 0 ROM BAR 0, 1 no-snoop off, 2 CLKREQ on, 3 LTR max); default 0");
+int nv_rs_gp107_devinit_pcicfg(void) { return gp107_devinit_pcicfg; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

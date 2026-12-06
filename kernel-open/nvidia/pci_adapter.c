@@ -471,6 +471,43 @@ out:
     mutex_unlock(&p->access);
     return error;
 }
+/*
+ * Diagnostic for the GP107 cold-Devinit dependency on an earlier stock open:
+ * apply the config-space values a stock-opened GP107 keeps across D3cold.
+ * bit 0 ROM BAR = 0, bit 1 clear DEVCTL no-snoop, bit 2 set LNKCTL CLKREQ,
+ * bit 3 LTR max snoop/no-snoop latency = 0x17ff17ff. Logs before and after.
+ */
+int nv_rs_pci_devinit_config(struct nv_rs_pci *p, u32 mask)
+{
+    u32 rom = 0, rom_after = 0, ltr = 0, ltr_after = 0;
+    u16 devctl = 0, lnkctl = 0, devctl_after = 0, lnkctl_after = 0;
+    int ltr_pos, error = 0;
+
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto out; }
+    ltr_pos = pci_find_ext_capability(p->pdev, PCI_EXT_CAP_ID_LTR);
+    if (pci_read_config_dword(p->pdev, PCI_ROM_ADDRESS, &rom) ||
+        pcie_capability_read_word(p->pdev, PCI_EXP_DEVCTL, &devctl) ||
+        pcie_capability_read_word(p->pdev, PCI_EXP_LNKCTL, &lnkctl) ||
+        (ltr_pos && pci_read_config_dword(p->pdev, ltr_pos + PCI_LTR_MAX_SNOOP_LAT, &ltr))) {
+        error = -EIO;
+        goto out;
+    }
+    if ((mask & 1) && pci_write_config_dword(p->pdev, PCI_ROM_ADDRESS, 0)) error = -EIO;
+    if ((mask & 2) && pcie_capability_clear_word(p->pdev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_NOSNOOP_EN)) error = -EIO;
+    if ((mask & 4) && pcie_capability_set_word(p->pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_CLKREQ_EN)) error = -EIO;
+    if ((mask & 8) && ltr_pos && pci_write_config_dword(p->pdev, ltr_pos + PCI_LTR_MAX_SNOOP_LAT, 0x17ff17ff)) error = -EIO;
+    pci_read_config_dword(p->pdev, PCI_ROM_ADDRESS, &rom_after);
+    pcie_capability_read_word(p->pdev, PCI_EXP_DEVCTL, &devctl_after);
+    pcie_capability_read_word(p->pdev, PCI_EXP_LNKCTL, &lnkctl_after);
+    if (ltr_pos) pci_read_config_dword(p->pdev, ltr_pos + PCI_LTR_MAX_SNOOP_LAT, &ltr_after);
+    pci_info(p->pdev, "nvidia_rs: devinit config mask %#x rom %#x->%#x devctl %#x->%#x lnkctl %#x->%#x ltr@%#x %#x->%#x\n",
+             mask, rom, rom_after, devctl, devctl_after, lnkctl, lnkctl_after, ltr_pos, ltr, ltr_after);
+out:
+    mutex_unlock(&p->access);
+    return error;
+}
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;

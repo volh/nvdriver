@@ -2603,6 +2603,17 @@ fn gp107_cold_post_if_needed(
         let previous = unsafe { nv_rs_pci_io_decode(pci, policy == 1) };
         unsafe { nv_rs_bringup_note(pci, 0x4c47_01fc, (policy as u32) << 16 | (previous as u32 & 0xffff)) };
     }
+    // Diagnostic, default off: the config-space values a stock-opened GP107
+    // keeps across D3cold (ROM BAR, no-snoop, CLKREQ, LTR). Not driver policy.
+    unsafe extern "C" {
+        fn nv_rs_gp107_devinit_pcicfg() -> i32;
+        fn nv_rs_pci_devinit_config(pci: *mut core::ffi::c_void, mask: u32) -> i32;
+    }
+    let mask = unsafe { nv_rs_gp107_devinit_pcicfg() } as u32 & 0xf;
+    if mask != 0 {
+        let result = unsafe { nv_rs_pci_devinit_config(pci, mask) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_02e0, mask << 16 | (result as u32 & 0xffff)) };
+    }
     let mut guard = unsafe { lease.lock_register_io()? };
     crate::devinit_bringup::gp107_cold_post(&mut guard, device, &firmware, &rom).map(|_| ())
 }
