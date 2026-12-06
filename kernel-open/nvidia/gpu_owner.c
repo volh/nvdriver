@@ -114,6 +114,10 @@ static bool gp107_cold_fll_unlocked = true;
 module_param(gp107_cold_fll_unlocked, bool, 0400);
 MODULE_PARM_DESC(gp107_cold_fll_unlocked, "Let GP107 clock control start from FLLs in the cold-POST form (no bit-16 mode); the PMU's first request programs them (default on)");
 bool nv_rs_gp107_cold_fll_unlocked(void) { return gp107_cold_fll_unlocked; }
+static bool gp107_mclk_cold;
+module_param(gp107_mclk_cold, bool, 0400);
+MODULE_PARM_DESC(gp107_mclk_cold, "Experiment: replay stock's first-open memory training and switch MCLK after nvidia_rs's own cold POST (default off)");
+bool nv_rs_gp107_mclk_cold(void) { return gp107_mclk_cold; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

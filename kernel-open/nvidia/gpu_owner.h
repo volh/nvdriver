@@ -82,6 +82,7 @@ bool nv_rs_gp107_cold_post(void);
 int nv_rs_gp107_devinit_io(void);
 int nv_rs_gp107_devinit_pcicfg(void);
 bool nv_rs_gp107_cold_fll_unlocked(void);
+bool nv_rs_gp107_mclk_cold(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
 bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);

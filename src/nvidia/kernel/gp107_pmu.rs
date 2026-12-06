@@ -1179,14 +1179,36 @@ impl Session {
         let ctrl = io.register(gp107_mclk::MPLL_CTRL)?;
         let refmpll = io.register(gp107_mclk::REFMPLL_COEFF)?;
         let source = io.register(gp107_mclk::MCLK_SOURCE)?;
+        unsafe extern "C" {
+            fn nv_rs_gp107_mclk_cold() -> bool;
+        }
+        // Experiment, default off: P0 training failed after the cold
+        // preparation (2026-12-06, FBP 0 status 0x0a), so a cold start
+        // keeps the POST memory clock unless gp107_mclk_cold is set.
+        let cold = up
+            && unsafe { nv_rs_gp107_mclk_cold() }
+            && gp107_mclk::p8_cold_entry(ctrl, refmpll, source);
         let entry = if up {
-            gp107_mclk::p8_entry_ok(ctrl, refmpll, source)
+            gp107_mclk::p8_entry_ok(ctrl, refmpll, source) || cold
         } else {
             gp107_mclk::p0_entry_ok(ctrl, source)
         };
         io.note(NOTE_MCLK, (u32::from(up) << 31) | (u32::from(entry) << 30) | (source << 24) | (ctrl & 0xff_ffff));
         if !entry {
+            // Full entry registers when the check refuses (cold-path diagnosis).
+            io.note(0x4c47_02e5, ctrl);
+            io.note(0x4c47_02e6, refmpll);
+            io.note(0x4c47_02e7, source);
             return Err(INVALID_STATE);
+        }
+        if cold {
+            for (index, step) in gp107_mclk::COLD_P8_PREPARE.iter().enumerate() {
+                if let Err(status) = Self::run_mclk_step(io, transport, *step) {
+                    io.note(0x4c47_02e8, ((index as u32) << 16) | (status.0 & 0xffff));
+                    return Err(status);
+                }
+            }
+            io.note(0x4c47_02e8, 0x00ff_0000);
         }
         let steps: &[gp107_mclk::Step] = if up {
             &gp107_mclk::UP_P8_TO_P0
