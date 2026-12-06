@@ -2760,7 +2760,11 @@ impl LiveEngine {
             return Err(-16);
         }
         let mut drained = true;
+        // Display state lives in VRAM and engine registers that do not survive
+        // a runtime stop (or D3cold); a restarted engine brings it up again.
         self.gp107_rom = None;
+        self.gp107_display_core_state = None;
+        self.gp107_scanout = None;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();

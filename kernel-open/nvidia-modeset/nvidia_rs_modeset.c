@@ -426,6 +426,12 @@ struct nv_rs_kms_device {
 	/* GP107 (Pascal, EVO display): scanout through nvidia_rs's
 	 * nv_rs_modeset_gp107_* exports, head 0 on DP-2 only. */
 	bool gp107;
+	/* GP107 has no hotplug interrupt path yet: poll the DP-2 sink-present
+	 * bit once a second, report a change after two equal reads. */
+	struct delayed_work gp107_hpd_work;
+	int gp107_hpd_reported;
+	int gp107_hpd_pending;
+	bool gp107_hpd_started;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -603,6 +609,31 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.hotplug)
 		nv_rs_drm_cbs.hotplug(dev->gpu_id, dpy_mask);
 	up_read(&nv_rs_drm_cbs_rwsem);
+}
+
+#define NV_RS_GP107_HPD_POLL_MS 1000
+
+static void kms_gp107_hpd_work_fn(struct work_struct *work)
+{
+	struct nv_rs_kms_device *dev = container_of(to_delayed_work(work),
+						    struct nv_rs_kms_device,
+						    gp107_hpd_work);
+	int now = (nv_rs_modeset_gp107_connected(dev->gpu_id) & 1U) ? 1 : 0;
+
+	if (now != dev->gp107_hpd_reported) {
+		if (now == dev->gp107_hpd_pending) {
+			dev->gp107_hpd_reported = now;
+			pr_info("nvidia_rs_modeset: GP107 DP-2 %s\n",
+				now ? "connected" : "disconnected");
+			kms_hotplug_irq_trampoline((unsigned long)dev, 1U);
+		}
+		dev->gp107_hpd_pending = now;
+	} else {
+		dev->gp107_hpd_pending = now;
+	}
+	if (nv_rs_kms_wq)
+		queue_delayed_work(nv_rs_kms_wq, &dev->gp107_hpd_work,
+				   msecs_to_jiffies(NV_RS_GP107_HPD_POLL_MS));
 }
 
 /* ---- Callbacks from nvidia_rs.ko ---- */
@@ -872,6 +903,15 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			if (dev->gp107) {
 				dev->caps.display_present = 1;
 				dev->num_heads = 1;
+				INIT_DELAYED_WORK(&dev->gp107_hpd_work, kms_gp107_hpd_work_fn);
+				dev->gp107_hpd_reported =
+					(nv_rs_modeset_gp107_connected(gpu_id) & 1U) ? 1 : 0;
+				dev->gp107_hpd_pending = dev->gp107_hpd_reported;
+				if (nv_rs_kms_wq) {
+					queue_delayed_work(nv_rs_kms_wq, &dev->gp107_hpd_work,
+							   msecs_to_jiffies(NV_RS_GP107_HPD_POLL_MS));
+					dev->gp107_hpd_started = true;
+				}
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -1003,6 +1043,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	if (dev->hotplug_irq_slot >= 0) {
 		nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot);
 		dev->hotplug_irq_slot = -1;
+	}
+	if (dev->gp107_hpd_started) {
+		cancel_delayed_work_sync(&dev->gp107_hpd_work);
+		dev->gp107_hpd_started = false;
 	}
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
