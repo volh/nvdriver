@@ -2522,6 +2522,7 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
+    gp107_disable_no_snoop(lease)?;
     gp107_cold_post_if_needed(lease, profile)?;
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -2571,6 +2572,30 @@ fn try_gp107_signed_runtime(
 /// the register lock is taken, as the generic Pascal start does.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+/// KernelBif no-snoop setup. Stock's `_nv039179rm` calls KernelBif slot
+/// +0x1c8 (`_nv039129rm`), which read-modify-writes bit 11 of 0x88080, the
+/// GPU's register copy of PCIe Device Control. Stock enables no-snoop only
+/// when a platform flag (+0x59 of the object at `_nv029075rm`+0x208) is clear
+/// and the GPU is not chip-table entry 0x3c; on this laptop a stock open
+/// leaves it off (config space after every stock open, 2026-12-06). Which
+/// flag is set here is not derived yet, so the value written is the observed
+/// one. With no-snoop on, nvidia_rs's cold Devinit fails (status 0xffff); with
+/// it off, cold Devinit succeeds without any stock run in the boot.
+#[inline(never)]
+fn gp107_disable_no_snoop(lease: &GpuLease) -> Result<(), i32> {
+    const XVE_DEVICE_CONTROL: u32 = 0x8_8080;
+    const NO_SNOOP_ENABLE: u32 = 1 << 11;
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let value = guard.read(XVE_DEVICE_CONTROL)?;
+    if value & NO_SNOOP_ENABLE != 0 {
+        guard.write(XVE_DEVICE_CONTROL, value & !NO_SNOOP_ENABLE)?;
+    }
+    let after = guard.read(XVE_DEVICE_CONTROL)?;
+    let packed = (value & 0xffff) << 16 | (after & 0xffff);
+    unsafe { nv_rs_bringup_note(lease.pci_token(), 0x4c47_02e1, packed) };
+    Ok(())
+}
+
 fn gp107_cold_post_if_needed(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
