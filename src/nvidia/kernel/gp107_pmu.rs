@@ -997,14 +997,49 @@ impl Session {
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status)?;
         let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status)?;
-        let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
-        vid.expected_duty(point.rail.target_uv)?;
-        let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
-        let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
+        // Which start step failed (stage << 16 | status), then the raw
+        // registers it read: diagnostics for the cold-path start.
+        let stage = |io: &mut PmuIo<'_, '_>, stage: u32, status: NvStatus| {
+            io.note(0x4c47_02d6, stage << 16 | (status.0 & 0xffff));
+            status
+        };
+        let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())
+            .map_err(|s| stage(io, 1, s))?;
+        vid.expected_duty(point.rail.target_uv)
+            .map_err(|s| stage(io, 2, s))?;
+        let (duty, initial_uv) = match BoardGroups::read_vid(io, &vid) {
+            Ok(value) => value,
+            Err(status) => {
+                for offset in [
+                    gp107_voltage::VID_PERIOD_REGISTER,
+                    gp107_voltage::VID_DUTY_REGISTER,
+                ] {
+                    let value = io.register(offset).unwrap_or(u32::MAX);
+                    io.note(0x4c47_02d7, value);
+                }
+                return Err(stage(io, 3, status));
+            }
+        };
+        let initial = match BoardGroups::read_fll_requests(io, tables.fll) {
+            Ok(value) => value,
+            Err(status) => {
+                for base in FLL_BASES {
+                    let control = io.register(base).unwrap_or(u32::MAX);
+                    let request = io.register(base + 0x58).unwrap_or(u32::MAX);
+                    io.note(0x4c47_02d8, control);
+                    io.note(0x4c47_02d9, request);
+                }
+                return Err(stage(io, 4, status));
+            }
+        };
+        let logic_uv =
+            BoardGroups::read_logic_voltage(io, transport).map_err(|s| stage(io, 5, s))?;
+        io.note(0x4c47_02da, initial_uv);
+        io.note(0x4c47_02db, logic_uv);
         // After nvidia_rs's own cold POST the rail sits at the VBIOS boot
         // voltage, at or above the boost target. That rail already covers
         // the boost clocks, so raise() then changes clocks only.
-        let failed = u32::from(initial_uv != BoardGroups::read_logic_voltage(io, transport)?)
+        let failed = u32::from(initial_uv != logic_uv)
             | u32::from(initial_uv < point.rail.minimum_uv) << 1
             | u32::from(initial.gpc_khz >= point.clocks.gpc_khz) << 2
             | u32::from(initial.xbar_khz > point.clocks.xbar_khz) << 3
@@ -1024,13 +1059,15 @@ impl Session {
                 minimum_uv: initial_uv,
             },
         };
-        if vid.expected_duty(initial_uv)? != duty {
+        if vid.expected_duty(initial_uv).map_err(|s| stage(io, 6, s))? != duty {
             io.note(0x4c47_02d1, 1 << 5);
             io.note(0x4c47_02d5, duty);
             return Err(INVALID_STATE);
         }
-        let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
+        let levels =
+            gp107_clock_pstate::ClockPstates::from_rom(tables.rom).map_err(|s| stage(io, 7, s))?;
         RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())
+            .map_err(|s| stage(io, 8, s))
     }
 
     #[inline(never)]
