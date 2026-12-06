@@ -396,3 +396,32 @@ pub(crate) fn probe_mst_edid(guard: &mut LockedGpuRegisters) {
     }
     let _ = aux.dpcd_write(DPCD_MSTM_CTRL, &mstm);
 }
+
+/// Display milestone 2a: read-only state of the display engine after
+/// nvidia_rs's own bring-up (register meanings from nouveau gf119/gp102
+/// disp). Notes 0x4c4703e0 index << 24 | 0, then 0x4c4703e1 the value, for:
+/// 0 PMC enable 0x200, 1 head count 0x022448, 2 head/SOR masks 0x612004,
+/// 3 VBIOS ownership 0x6100ac, 4 instance pointer 0x610010, 5 interrupt
+/// enables 0x6100b0, 6 0x6194e8, 7 head 0 caps 0x616104, 8 SOR 0 caps
+/// 0x61c000, 9 SOR 1 caps 0x61c800, then 0x10 + ctrl for channel control
+/// 0x610490 + ctrl * 0x10 (ctrl 0..13).
+#[inline(never)]
+pub(crate) fn probe_engine(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let note = |stage: u32, value: u32| unsafe { nv_rs_bringup_note(pci, stage, value) };
+    let fixed = [
+        0x000200, 0x022448, 0x612004, 0x6100ac, 0x610010, 0x6100b0, 0x6194e8, 0x616104,
+        0x61c000, 0x61c800,
+    ];
+    for (index, register) in fixed.iter().enumerate() {
+        let value = guard.read(*register).unwrap_or(0xdead_dead);
+        note(0x4c47_03e0, (index as u32) << 24 | *register);
+        note(0x4c47_03e1, value);
+    }
+    for ctrl in 0..14u32 {
+        let register = 0x610490 + ctrl * 0x10;
+        let value = guard.read(register).unwrap_or(0xdead_dead);
+        note(0x4c47_03e0, (0x10 + ctrl) << 24 | register);
+        note(0x4c47_03e1, value);
+    }
+}

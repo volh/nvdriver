@@ -2532,6 +2532,7 @@ fn try_gp107_signed_runtime(
             let mut guard = unsafe { lease.lock_register_io()? };
             crate::gp107_display_probe::probe(&mut guard);
             crate::gp107_display_probe::probe_mst_edid(&mut guard);
+            crate::gp107_display_probe::probe_engine(&mut guard);
         }
     }
     let (fb_bytes, debug) = {
