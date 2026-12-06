@@ -6606,7 +6606,7 @@ impl Engine for LiveEnginePool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-mod gp107_display;
+pub(crate) mod gp107_display;
 
 #[cfg(test)]
 mod tests {

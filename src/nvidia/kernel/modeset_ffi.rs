@@ -1803,3 +1803,66 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
         Err(err) => err,
     }
 }
+
+/// GP107 (Pascal) display: bit 0 set when a sink answers on DP-2.
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gp107_connected(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::gp107_display_connected(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// GP107 display: the DP-2 sink's 128-byte EDID base block into `buf`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gp107_edid(gpu_id: u32, buf: *mut u8, len: u32) -> i32 {
+    if buf.is_null() || len < 128 {
+        return -22;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let out = &mut *(buf as *mut [u8; 128]);
+        crate::rmapi_node::gp107_display_edid(gpu_id, out)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        -19
+    }
+}
+
+/// GP107 display: show the pitch-linear A8R8G8B8 surface at VRAM offset
+/// `fb` (pitch `pitch` bytes) on DP-2 with `mode`, or turn DP-2 off when
+/// `mode` is null. An unchanged mode only flips the surface.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gp107_commit(
+    gpu_id: u32,
+    mode: *const crate::rmapi_engine::gp107_display::Gp107DispMode,
+    fb: u64,
+    pitch: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::gp107_display_commit(gpu_id, mode.as_ref(), fb, pitch)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, mode, fb, pitch);
+        -19
+    }
+}

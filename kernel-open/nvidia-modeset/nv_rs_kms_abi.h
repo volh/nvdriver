@@ -111,6 +111,20 @@ struct nv_rs_kms_mode_timings {
 };
 
 /* Must match Rust #[repr(C)] NvRsModesetVramAlloc in src/nvidia/kernel/modeset_ffi.rs. */
+/* GP107 (Pascal) display through nvidia_rs (DP-2 only for now). Layout
+ * matches Gp107DispMode in rmapi_engine/gp107_display.rs. flags: bit 0
+ * positive hsync, bit 1 positive vsync. */
+struct nv_rs_gp107_disp_mode {
+	u32 pixel_clock_khz;
+	u32 hdisplay, hsync_start, hsync_end, htotal;
+	u32 vdisplay, vsync_start, vsync_end, vtotal;
+	u32 flags;
+};
+extern u32 nv_rs_modeset_gp107_connected(u32 gpu_id);
+extern int nv_rs_modeset_gp107_edid(u32 gpu_id, u8 *buf, u32 len);
+extern int nv_rs_modeset_gp107_commit(u32 gpu_id, const struct nv_rs_gp107_disp_mode *mode,
+				      u64 fb, u32 pitch);
+
 struct nv_rs_modeset_vram_alloc {
 	u64 vram_offset;
 	u64 bar1_phys;

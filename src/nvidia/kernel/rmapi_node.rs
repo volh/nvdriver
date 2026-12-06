@@ -446,6 +446,42 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
     }
 }
 
+/// GP107 display for `nvidia_rs_modeset.ko` (see rmapi_engine/gp107_display.rs).
+/// Caller holds `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp107_display_connected(gpu_id: u32) -> u32 {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .map_or(0, |engine| engine.gp107_display_connected())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp107_display_edid(gpu_id: u32, out: &mut [u8; 128]) -> i32 {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.gp107_display_edid(out).err().unwrap_or(0),
+            None => -19,
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp107_display_commit(
+    gpu_id: u32,
+    mode: Option<&crate::rmapi_engine::gp107_display::Gp107DispMode>,
+    fb: u64,
+    pitch: u32,
+) -> i32 {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.gp107_display_commit(mode, fb, pitch).err().unwrap_or(0),
+            None => -19,
+        }
+    }
+}
+
 /// Returns `(peer_a_to_b, peer_b_to_a)` if the hardware PCIe P2P Mailbox is already
 /// programmed between `gpu_a` and `gpu_b` (without allocating a new link).
 #[cfg(not(nv_rs_edu_guest))]
