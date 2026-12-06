@@ -118,6 +118,10 @@ static bool gp107_mclk_cold = true;
 module_param(gp107_mclk_cold, bool, 0400);
 MODULE_PARM_DESC(gp107_mclk_cold, "Replay stock's memory state init and first-open training, then switch MCLK, after nvidia_rs's own cold POST (default on)");
 bool nv_rs_gp107_mclk_cold(void) { return gp107_mclk_cold; }
+static bool gp107_display_probe;
+module_param(gp107_display_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_display_probe, "Diagnostic: read DP sink DPCD over AUX on the GTX 1050 Ti Max-Q outputs at bring-up (default off)");
+bool nv_rs_gp107_display_probe(void) { return gp107_display_probe; }
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
