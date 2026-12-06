@@ -139,8 +139,10 @@ impl LiveEngine {
     pub(super) fn gp107_display_bringup(&mut self) {
         if let Err((step, error)) = self.gp107_display_core() {
             self.display_note(0x4c47_03f0, step << 24 | (error.unsigned_abs() & 0xffff));
-        } else {
-            self.gp107_display_link();
+        } else if let Some((inst, push, sync, mut put)) = self.gp107_display_core_state {
+            if self.gp107_display_link() {
+                self.gp107_display_modeset(inst, push, sync, &mut put);
+            }
         }
         // Shut the core channel and engine interrupts down again
         // (`gf119_disp_core_fini`, `gf119_disp_fini`).
@@ -201,7 +203,9 @@ impl LiveEngine {
         ]).map_err(|e| (8, e))?;
         let done = self.display_wait_vram(sync, 1, 1, 2000);
         self.display_note(0x4c47_03f4, self.pramin_read32_checked(sync).unwrap_or(u32::MAX));
-        done.map(|_| ()).map_err(|e| (9, e))
+        done.map_err(|e| (9, e))?;
+        self.gp107_display_core_state = Some((inst, push, sync, put));
+        Ok(())
     }
 }
 
@@ -535,13 +539,17 @@ impl LiveEngine {
     /// 0x4c470405 script failures (script << 16 | code), 0x4c470406 result
     /// (1 = trained).
     #[inline(never)]
-    pub(super) fn gp107_display_link(&self) {
+    pub(super) fn gp107_display_link(&self) -> bool {
         let result = self.gp107_display_link_inner();
         match result {
-            Ok(()) => self.display_note(0x4c47_0406, 1),
+            Ok(()) => {
+                self.display_note(0x4c47_0406, 1);
+                true
+            }
             Err((step, error)) => {
                 self.display_note(0x4c47_0400, step << 24 | (error.unsigned_abs() & 0xffff));
                 self.display_note(0x4c47_0406, 0);
+                false
             }
         }
     }
@@ -666,5 +674,221 @@ impl LiveEngine {
         self.display_note(0x4c47_0403, u32::from_le_bytes([stat[0], stat[1], stat[2], stat[3]]));
         self.display_note(0x4c47_0404, u32::from_le_bytes(conf));
         if eq_done { Ok(()) } else { Err((19, -5)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2d: mode set on head 0 -> SOR0 link B (DP-2) at 2560x1440@60
+// from the monitor's EDID detailed timing (AOC Q32G1WG4: 241.50 MHz,
+// h 2560/48/32/160, v 1440/3/5/41, +h +v), scanning out a pitch-linear
+// A8R8G8B8 core surface. Methods: nouveau dispnv50 head907d/head917d/
+// core907d/sor907d (cl907d.h); supervisor: gf119_disp_super and
+// nv50_disp_super_2_1/2_2/3_0, nv50_disp_super_2_2_dp, gf119_sor_clock,
+// gf119_head_rgclk, gf100_devinit_pll_set with gt215_pll_calc on this
+// VBIOS's PLL table (VPLL0 0x614140, 27 MHz ref: P 6, M 2, N 106,
+// fN 0x1aab, checked offline).
+
+unsafe extern "C" {
+    fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
+}
+
+const VRAM_HANDLE: u32 = 0xf000_0001; // NV50_DISP_HANDLE_VRAM
+const VRAM_CTXDMA_OFFSET: u32 = 0x1020;
+const WIDTH: u32 = 2560;
+const HEIGHT: u32 = 1440;
+const PITCH: u32 = WIDTH * 4;
+const PIXEL_HZ: u32 = 241_500_000;
+// nv50_head_atomic_check_mode on the EDID timing.
+const H_TOTAL: u32 = 2720;
+const H_SYNC_END: u32 = 31;
+const H_BLANK_END: u32 = 111;
+const H_BLANK_START: u32 = 2671;
+const V_TOTAL: u32 = 1481;
+const V_SYNC_END: u32 = 4;
+const V_BLANK_END: u32 = 37;
+const V_BLANK_START: u32 = 1477;
+const DP_HBLANK_SYMBOLS: u32 = 336;
+const DP_VBLANK_SYMBOLS: u32 = 3150;
+const DP_WATERMARK: u32 = 20;
+const VPLL0: u32 = 0x61_4140;
+const VPLL0_COEFF: u32 = 6 << 16 | 106 << 8 | 2;
+const VPLL0_FRACTION: u32 = 0x1aab << 16;
+const ONINT2_SCRIPT: u16 = 0x5f71;
+const ONINT3_SCRIPT: u16 = 0x5e38;
+
+impl LiveEngine {
+    /// Four horizontal bands: red, green, blue, white.
+    fn gp107_fill_pattern(&self, fb: u64) -> Result<(), i32> {
+        const BANDS: [u32; 4] = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff];
+        let band_bytes = u64::from(PITCH) * u64::from(HEIGHT / 4);
+        self.with_gp107_pramin(|| {
+            for (band, color) in BANDS.iter().enumerate() {
+                let mut address = fb + band as u64 * band_bytes;
+                let end = address + band_bytes;
+                while address < end {
+                    let window_end = ((address >> 16) + 1) << 16;
+                    let chunk = window_end.min(end) - address;
+                    let offset = self.select_gp107_pramin(address)?;
+                    let status = unsafe { nv_rs_pci_bar0_fill32(self.pci, offset, *color, (chunk / 4) as u32) };
+                    if status != 0 {
+                        return Err(status);
+                    }
+                    address += chunk;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Supervisor stage work for this one mode set (nothing armed before).
+    fn gp107_supervise(&self, rom: &[u8], dp_flags: u8, stage: u32, heads: u32) -> Result<(), i32> {
+        match stage {
+            2 => {
+                if heads & 0x0001_0000 != 0 {
+                    // 2.1: pixel clock (gf100_devinit_pll_set, VPLL).
+                    self.display_mask(VPLL0 + 0x0c, 0, 0x100)?;
+                    self.write_pascal_register(u64::from(VPLL0 + 0x04), VPLL0_COEFF)?;
+                    self.write_pascal_register(u64::from(VPLL0 + 0x10), VPLL0_FRACTION)?;
+                }
+                if heads & 0x0000_1000 != 0 {
+                    // 2.2: OnInt2, RG clock divider, DP config, SOR clock.
+                    self.run_script(rom, ONINT2_SCRIPT, dp_flags)?;
+                    self.display_mask(0x61_2200, 0xf, 0)?;
+                    self.display_mask(0x61_6620, 0xffff, DP_HBLANK_SYMBOLS)?;
+                    self.display_mask(0x61_6624, 0x00ff_ffff, DP_VBLANK_SYMBOLS)?;
+                    self.display_mask(0x61_6610, 0x0800_003f, 0x0800_0000 | DP_WATERMARK)?;
+                    self.display_mask(0x61_2300 + DP2_SOR * 0x800, 0x707, 0)?;
+                }
+            }
+            3 if heads & 0x0000_1000 != 0 => self.run_script(rom, ONINT3_SCRIPT, dp_flags)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Milestone 2d. Notes: 0x4c470410 step << 24 | errno, 0x4c470411
+    /// framebuffer >> 8, 0x4c470412 stage << 24 | head mask (per supervisor),
+    /// 0x4c470413 completion notifier, 0x4c470414 SOR0 0x61c004 and
+    /// 0x4c470415 head 0 0x6101d4 snapshot after the mode set,
+    /// 0x4c470416 result (1 = all stages serviced and UPDATE completed).
+    #[inline(never)]
+    pub(super) fn gp107_display_modeset(&mut self, inst: u64, push: u64, sync: u64, put: &mut u32) {
+        match self.gp107_display_modeset_inner(inst, push, sync, put) {
+            Ok(()) => {
+                self.display_note(0x4c47_0416, 1);
+                // Hold the picture so it can be seen.
+                ScriptIo { engine: self }.delay_us(10_000_000);
+            }
+            Err((step, error)) => {
+                self.display_note(0x4c47_0410, step << 24 | (error.unsigned_abs() & 0xffff));
+                self.display_note(0x4c47_0416, 0);
+            }
+        }
+    }
+
+    fn gp107_display_modeset_inner(&mut self, inst: u64, push: u64, sync: u64, put: &mut u32) -> Result<(), (u32, i32)> {
+        let rom_buf = crate::devinit_bringup::AcpiRom::read(self.pci, 0x1c8c).map_err(|e| (1, e))?;
+        let rom = rom_buf.bytes();
+        let flags = dp_output(rom).map_err(|e| (1, e))?.flags;
+        // Framebuffer and a context DMA spanning VRAM (NV50_DISP_HANDLE_VRAM).
+        let fb_bytes = u64::from(PITCH) * u64::from(HEIGHT);
+        let fb = self.alloc_vram(fb_bytes, 0x1_0000).ok_or((2, -12))?;
+        self.display_note(0x4c47_0411, (fb >> 8) as u32);
+        self.gp107_fill_pattern(fb).map_err(|e| (3, e))?;
+        // Limit the window to memory that exists (nouveau: ram_user - 1).
+        let object = [0x9, 0, ((fb + fb_bytes - 1) >> 8) as u32, 0, 0, 0];
+        self.write_gp107_pramin_words(inst + u64::from(VRAM_CTXDMA_OFFSET), &object).map_err(|e| (4, e))?;
+        let slot = ramht_hash(CORE_CHID, VRAM_HANDLE);
+        let context = CORE_CHID << 27 | 1 | VRAM_CTXDMA_OFFSET << 9;
+        self.write_gp107_pramin_words(inst + u64::from(slot) * 8, &[VRAM_HANDLE, context]).map_err(|e| (4, e))?;
+        self.flush_pascal_bar1().map_err(|e| (4, e))?;
+        // Core methods for head 0 / SOR0, in three cumulative groups, each
+        // followed by its own UPDATE, to find which state the engine
+        // rejects. Notes per group: 0x4c470419 group << 24 | outcome
+        // (1 completed, 2 exception) and, on exception, 0x4c47041a the
+        // reason word 0x6111f8 and 0x4c47041b the method word 0x6111f0.
+        let h = 0u32; // head 0 offset (0x300 per head)
+        let fb_lo = (fb >> 8) as u32;
+        let timing: &[u32] = &[
+            method(0x404 + h, 2), 5 << 6, 0x31ec_6000, // OUTPUT_RESOURCE (24 bpp, +h +v), SET_CONTROL
+            method(0x410 + h, 6), 0,
+            H_TOTAL | V_TOTAL << 16,
+            H_SYNC_END | V_SYNC_END << 16,
+            H_BLANK_END | V_BLANK_END << 16,
+            H_BLANK_START | V_BLANK_START << 16,
+            1, // VERT_BLANK2: YSTART 1, YEND 0 (progressive)
+            method(0x42c + h, 1), 0,
+            method(0x450 + h, 3), PIXEL_HZ, 2 << 20, PIXEL_HZ,
+        ];
+        let layers: &[u32] = &[
+            method(0x448 + h, 1), 0,
+            method(0x45c + h, 1), 0,
+            method(0x480 + h, 1), 1 << 24 | 1 << 26,
+            method(0x48c + h, 1), 0,
+            method(0x4a0 + h, 1), 0, // NV917D HEAD_SET_DITHER_CONTROL
+            method(0x4d0 + h, 2), 0, 1 << 8,
+        ];
+        let view: &[u32] = &[
+            method(0x494 + h, 2), 0, 0x400 << 8, // OUTPUT_SCALER, PROCAMP
+            method(0x4b0 + h, 1), 0,
+            method(0x4b8 + h, 1), WIDTH | HEIGHT << 16,
+            method(0x4c0 + h, 3), WIDTH | HEIGHT << 16, WIDTH | HEIGHT << 16, WIDTH | HEIGHT << 16,
+        ];
+        let surface: &[u32] = &[
+            method(0x460 + h, 1), fb_lo,
+            method(0x468 + h, 4), WIDTH | HEIGHT << 16, (PITCH >> 8) << 8 | 1 << 24, 0xcf << 8, VRAM_HANDLE,
+        ];
+        let output: &[u32] = &[method(0x200, 1), 1 | 9 << 8]; // SOR_SET_CONTROL(0): head 0, DP_B
+        let mut serviced = 0u32;
+        let mut failed = false;
+        for (group, methods) in [timing, output, layers, view, surface].iter().enumerate() {
+            let group = group as u32 + 1;
+            self.write_gp107_pramin_words(sync, &[0]).map_err(|e| (5, e))?;
+            self.gp107_core_push(push, put, methods).map_err(|e| (6, e))?;
+            self.gp107_core_push(push, put, &[method(SET_NOTIFIER_CONTROL, 1), NOTIFY_ENABLE, method(UPDATE, 2), 0, 0])
+                .map_err(|e| (6, e))?;
+            let mut clock = LinuxClock;
+            let start = clock.monotonic_ns();
+            let outcome = loop {
+                let pending = self.reg(0x61_00ac).map_err(|e| (7, e))? & 7;
+                if pending != 0 {
+                    self.write_pascal_register(0x61_00ac, pending).map_err(|e| (7, e))?;
+                    let heads = self.reg(0x61_01d4).map_err(|e| (7, e))?;
+                    let stage = if pending & 1 != 0 { 1 } else if pending & 2 != 0 { 2 } else { 3 };
+                    self.display_note(0x4c47_0412, group << 28 | stage << 24 | (heads & 0x00ff_ffff));
+                    self.gp107_supervise(rom, flags, stage, heads).map_err(|e| (8 + stage, e))?;
+                    for head in 0..4u32 {
+                        self.write_pascal_register(u64::from(0x61_01d4 + head * 0x800), 0).map_err(|e| (7, e))?;
+                    }
+                    self.write_pascal_register(0x61_01d0, 0x8000_0000).map_err(|e| (7, e))?;
+                    serviced |= 1 << stage;
+                }
+                if self.pramin_read32_checked(sync).unwrap_or(0) & 1 != 0 {
+                    break 1;
+                }
+                if self.reg(0x61_0088).map_err(|e| (7, e))? & 2 != 0 {
+                    self.display_note(0x4c47_041a, self.reg(0x61_11f8).unwrap_or(u32::MAX));
+                    self.display_note(0x4c47_041b, self.reg(0x61_11f0).unwrap_or(u32::MAX));
+                    // gp102_disp_intr_error: acknowledge and let the channel go on.
+                    self.write_pascal_register(0x61_009c, 1).map_err(|e| (7, e))?;
+                    self.write_pascal_register(0x61_11f0, 0x9000_0000).map_err(|e| (7, e))?;
+                    break 2;
+                }
+                if clock.monotonic_ns().wrapping_sub(start) >= 3_000_000_000 {
+                    break 3;
+                }
+                core::hint::spin_loop();
+            };
+            self.display_note(0x4c47_0419, group << 24 | outcome);
+            if outcome != 1 {
+                failed = true;
+            }
+        }
+        if failed {
+            return Err((12, -5));
+        }
+        self.display_note(0x4c47_0414, self.reg(0x61_c004).unwrap_or(u32::MAX));
+        self.display_note(0x4c47_0415, serviced);
+        Ok(())
     }
 }
