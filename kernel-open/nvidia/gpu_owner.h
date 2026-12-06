@@ -83,6 +83,7 @@ int nv_rs_gp107_devinit_io(void);
 int nv_rs_gp107_devinit_pcicfg(void);
 bool nv_rs_gp107_cold_fll_unlocked(void);
 bool nv_rs_gp107_release_to_d3cold(void);
+bool nv_rs_gp107_fbpa160_bit4(void);
 bool nv_rs_gp107_mclk_cold(void);
 bool nv_rs_gp107_display_probe(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);

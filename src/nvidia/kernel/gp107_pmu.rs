@@ -1230,6 +1230,19 @@ impl Session {
         let ctrl = io.register(gp107_mclk::MPLL_CTRL)?;
         let source = io.register(gp107_mclk::MCLK_SOURCE)?;
         io.note(NOTE_MCLK, (u32::from(up) << 31) | (source << 24) | (ctrl & 0xff_ffff));
+        unsafe extern "C" {
+            fn nv_rs_gp107_fbpa160_bit4() -> bool;
+        }
+        // Experiment (opt-in): stock-warm reads 0x900160 = 0x13, the cold
+        // P0 path 0x03. Notes 0x4c4702f0 before, 0x4c4702f1 after.
+        if cold && unsafe { nv_rs_gp107_fbpa160_bit4() } {
+            const FBPA_160: u32 = 0x90_0160;
+            let before = io.register(FBPA_160)?;
+            io.note(0x4c47_02f0, before);
+            io.write_register(FBPA_160, before | 0x10)?;
+            let after = io.register(FBPA_160)?;
+            io.note(0x4c47_02f1, after);
+        }
         Ok(())
     }
 

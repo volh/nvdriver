@@ -121,6 +121,12 @@ static bool gp107_release_to_d3cold;
 module_param(gp107_release_to_d3cold, bool, 0400);
 MODULE_PARM_DESC(gp107_release_to_d3cold, "GP107: the GPU is powered off after unload; tolerate FLL differences at release (default off)");
 bool nv_rs_gp107_release_to_d3cold(void) { return gp107_release_to_d3cold; }
+/* Experiment (2026-12-06): stock-warm GP107 reads FBPA 0x900160 = 0x13, our
+ * cold P0 path 0x03 (D2D 49 vs 31 GB/s). Set bit 4 after the cold P0 switch. */
+static bool gp107_fbpa160_bit4;
+module_param(gp107_fbpa160_bit4, bool, 0400);
+MODULE_PARM_DESC(gp107_fbpa160_bit4, "GP107 experiment: set FBPA 0x900160 bit 4 after the cold memory-clock switch to P0 (default off)");
+bool nv_rs_gp107_fbpa160_bit4(void) { return gp107_fbpa160_bit4; }
 static bool gp107_mclk_cold = true;
 module_param(gp107_mclk_cold, bool, 0400);
 MODULE_PARM_DESC(gp107_mclk_cold, "Replay stock's memory state init and first-open training, then switch MCLK, after nvidia_rs's own cold POST (default on)");
