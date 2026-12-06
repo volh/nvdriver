@@ -38,6 +38,19 @@ const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+
+unsafe extern "C" {
+    fn nv_rs_gp107_cold_fll_unlocked() -> bool;
+}
+
+/// Diagnostic: GPC FLL 0 control (low 24 bits, step in the top byte) and
+/// its +0x40 word after a clock-load step.
+fn note_fll(io: &mut PmuIo<'_, '_>, step: u32) {
+    let control = io.register(FLL_BASES[0]).unwrap_or(u32::MAX);
+    let word = io.register(FLL_BASES[0] + 0x40).unwrap_or(u32::MAX);
+    io.note(0x4c47_02e3, step << 24 | (control & 0x00ff_ffff));
+    io.note(0x4c47_02e4, word);
+}
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
 /// Snapshot the voltage command and the clock controllers before loading the
@@ -477,6 +490,7 @@ impl BoardGroups {
                 payload,
                 0x4c47_0190 + u32::from(group.class),
             )?;
+            note_fll(io, 0x10 + u32::from(group.class));
             if group.class == 5 {
                 Self::load_vin(io, transport)?;
             }
@@ -515,13 +529,32 @@ impl BoardGroups {
     ) -> Result<(), NvStatus> {
         // GP107's observed CLK_LOAD subtype 2 turns on its VIN devices
         // before PERF starts evaluating the voltage-frequency curve.
+        Self::clk_load(io, transport, 2, 0x18, 0x4c47_01a9)?;
+        note_fll(io, 0x22);
+        // Stock then sends CLK_LOAD subtype 4 with flags 0x04, before the
+        // class-6 group (stock mmiotrace 2026-12-05, LPQ elements 0xe-0xf at
+        // command surface 0xa000; same 0x20-byte request). After it, the
+        // FLLs read control 0x00010001 and +0x40/+0x44/+0x54 programmed;
+        // without it, after nvidia_rs's own cold POST they stay 0x1 and 0.
+        Self::clk_load(io, transport, 4, 0x04, 0x4c47_02e2)?;
+        note_fll(io, 0x24);
+        Ok(())
+    }
+
+    fn clk_load(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        subtype: u8,
+        flags: u8,
+        note: u32,
+    ) -> Result<(), NvStatus> {
         let mut request = [0u8; 0x20];
         request[1] = 0x0d;
         request[2] = 0x0a;
-        request[0x10] = 2;
-        request[0x14] = 0x18;
+        request[0x10] = subtype;
+        request[0x14] = flags;
         let status = transport.execute(io, &mut request)?;
-        io.note(0x4c47_01a9, status.0);
+        io.note(note, status.0);
         if status == NvStatus::OK {
             Ok(())
         } else {
@@ -590,7 +623,15 @@ impl BoardGroups {
             let request =
                 super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED
+            // Experiment (gp107_cold_fll_unlocked, default off): accept an
+            // enabled FLL without bit 16, the state nvidia_rs's own cold
+            // POST leaves, so the first clock request reaches the PMU.
+            let required = if unsafe { nv_rs_gp107_cold_fll_unlocked() } {
+                1
+            } else {
+                FLL_LOCK_ENABLED
+            };
+            if control & required != required
                 || coefficient == 0
                 || !matches!((request >> 2) & 3, 1 | 3)
             {
@@ -984,6 +1025,7 @@ impl Session {
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
         *vfe_touched = true;
         BoardGroups::set_vfe_active(io, transport, true).map_err(errno)?;
+        note_fll(io, 0x30);
         Self::apply_runtime_clock(io, transport, board, &tables, status.bytes_mut()).map_err(errno)
     }
 
