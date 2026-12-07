@@ -122,7 +122,7 @@ struct nv_rs_gp107_disp_mode {
 	u32 flags;
 };
 extern u32 nv_rs_modeset_gp107_connected(u32 gpu_id);
-/* EDID base + first extension into buf (>= 256 bytes); returns bytes or -errno. */
+/* EDID base + every announced extension (up to 7) into buf (>= 256 bytes); returns bytes or -errno. */
 extern int nv_rs_modeset_gp107_edid(u32 gpu_id, u8 *buf, u32 len);
 extern int nv_rs_modeset_gp107_commit(u32 gpu_id, const struct nv_rs_gp107_disp_mode *mode,
 				      u64 fb, u32 pitch);

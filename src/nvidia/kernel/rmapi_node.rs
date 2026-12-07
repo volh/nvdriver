@@ -458,7 +458,7 @@ pub(crate) unsafe fn gp107_display_connected(gpu_id: u32) -> u32 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn gp107_display_edid(gpu_id: u32, out: &mut [u8; 256]) -> i32 {
+pub(crate) unsafe fn gp107_display_edid(gpu_id: u32, out: &mut [u8]) -> i32 {
     unsafe {
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(engine) => match engine.gp107_display_edid(out) {

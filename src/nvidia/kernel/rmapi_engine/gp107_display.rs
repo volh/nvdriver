@@ -482,16 +482,22 @@ impl LiveEngine {
         Ok(())
     }
 
-    /// One 128-byte EDID block at DDC offset `block * 128` (blocks 0 and 1).
+    /// One 128-byte EDID block (0..=7). Blocks 2 and up select their E-DDC
+    /// segment (`block / 2`) at I2C address 0x30 first, as the kernel's
+    /// `drm_do_probe_ddc_edid` does; the offset within the segment goes to 0x50.
     fn edid_read_block(&self, block: u8, out: &mut [u8; 128]) -> Result<(), i32> {
         const I2C_WRITE_MOT: u32 = 0x4;
         const I2C_READ_MOT: u32 = 0x5;
         const I2C_READ: u32 = 0x1;
-        if block > 1 {
+        if block > 7 {
             return Err(-22);
         }
-        let mut offset = [block.wrapping_mul(128)];
+        let mut segment = [block / 2];
+        let mut offset = [(block % 2) * 128];
         let result = (|| {
+            if segment[0] != 0 && self.aux_xfer(I2C_WRITE_MOT, 0x30, &mut segment)? != 0 {
+                return Err(-5);
+            }
             if self.aux_xfer(I2C_WRITE_MOT, 0x50, &mut offset)? != 0 {
                 return Err(-5);
             }
@@ -1122,10 +1128,11 @@ impl LiveEngine {
         u32::from(self.reg(0xd958 + pad).is_ok_and(|stat| stat & 0x1000_0000 != 0))
     }
 
-    /// EDID base block of the DP-2 sink.
-    /// EDID base block plus the first extension block if present; returns
-    /// the number of bytes (128 or 256).
-    pub(crate) fn gp107_display_edid(&mut self, out: &mut [u8; 256]) -> Result<usize, i32> {
+    /// EDID of the DP-2 sink: the base block and every extension block it
+    /// announces (byte 126), up to 7 and as many as fit in `out`; returns the
+    /// number of bytes. DRM drops the whole EDID when an announced extension
+    /// is missing (the Dell P2725QE announces two).
+    pub(crate) fn gp107_display_edid(&mut self, out: &mut [u8]) -> Result<usize, i32> {
         self.gp107_display_ensure()?;
         // Route, SOR power and sink D0 first: a hub coming out of power
         // save may not pass DDC through otherwise. Note 0x4c47041e errno.
@@ -1136,14 +1143,14 @@ impl LiveEngine {
             for (i, byte) in block.iter().enumerate() {
                 out[i] = core::hint::black_box(*byte);
             }
-            if block[126] == 0 {
-                return Ok(128);
+            let blocks = 1 + usize::from(block[126]).min(7).min(out.len() / 128 - 1);
+            for index in 1..blocks {
+                self.edid_read_block(index as u8, &mut block)?;
+                for (i, byte) in block.iter().enumerate() {
+                    out[index * 128 + i] = core::hint::black_box(*byte);
+                }
             }
-            self.edid_read_block(1, &mut block)?;
-            for (i, byte) in block.iter().enumerate() {
-                out[128 + i] = core::hint::black_box(*byte);
-            }
-            Ok(256)
+            Ok(blocks * 128)
         })();
         match result {
             Err(error) => self.display_note(0x4c47_041e, error.unsigned_abs()),

@@ -1822,8 +1822,9 @@ pub unsafe extern "C" fn nv_rs_modeset_gp107_connected(gpu_id: u32) -> u32 {
     }
 }
 
-/// GP107 display: the DP-2 sink's EDID (base block and the first extension,
-/// if any) into `buf` (at least 256 bytes); returns the byte count or -errno.
+/// GP107 display: the DP-2 sink's EDID (base block and every announced
+/// extension, up to 7, as far as `len` allows) into `buf` (at least 256
+/// bytes); returns the byte count or -errno.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_gp107_edid(gpu_id: u32, buf: *mut u8, len: u32) -> i32 {
@@ -1834,7 +1835,8 @@ pub unsafe extern "C" fn nv_rs_modeset_gp107_edid(gpu_id: u32, buf: *mut u8, len
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let out = &mut *(buf as *mut [u8; 256]);
+        // Base block plus up to 7 extensions.
+        let out = core::slice::from_raw_parts_mut(buf, len.min(1024) as usize);
         crate::rmapi_node::gp107_display_edid(gpu_id, out)
     }
     #[cfg(nv_rs_edu_guest)]
