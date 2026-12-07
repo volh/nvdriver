@@ -9,7 +9,7 @@ Tested hardware: one ThinkPad X1 Extreme with a GeForce GTX 1050 Ti with Max-Q D
 (`10de:1c8c`, subsystem `17aa:2267`, 4 GiB GDDR5, VBIOS only through ACPI `_ROM`), Linux 7.3,
 NVIDIA userspace 580.196.07, Intel iGPU rendering the desktop. Other GP107 boards are untested.
 
-Everything below marked *verified* was run on that laptop between 2026-12-05 and 2026-12-06.
+Everything below marked *verified* was run on that laptop between 2026-12-05 and 2026-12-07.
 
 ## What works
 
@@ -34,6 +34,8 @@ CUDA sees 3840 MiB of VRAM (the GP107 reserve is 256 MiB instead of 512 MiB).
 derived from nouveau (MIT) and labelled as such in the code, not from the 580 binary:
 DP AUX and MST sideband EDID, core channel, VBIOS init scripts, DP link training at HBR2 x4,
 EDID-driven mode set, single stream through the dock's MST hub, 2560x1440 at 60 and 144 Hz.
+A Dell P2725QE on the laptop's USB-C port (DisplayPort alt mode, HBR2 x4) runs at 3840x2160 at
+60 Hz (verified 2026-12-07; its EDID has two extension blocks, all of which are read).
 KMS goes through upstream's `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko` with a GP107 branch.
 KDE Plasma (KWin, Wayland) used it as the scanout device for the external monitor while the Intel
 GPU rendered (KWin's CPU copy path).
@@ -52,8 +54,8 @@ the GPU (FLL state is lost in D3cold anyway).
 - Hotplug (1 s sink-present poll in `nvidia_rs_modeset`): built, not tested.
 - Runtime D3 while the driver stays bound (`gp107_rtd3=1`): built, not tested. With the display
   modules loaded the GPU stays on.
-- Suspend/resume, several monitors at once (MST multi-stream), HBR3, 4K (the 4K@60 math is unit
-  tested; the link is capped at HBR2 and faster modes are not offered).
+- Suspend/resume, several monitors at once (MST multi-stream), HBR3 (the link is capped at HBR2;
+  modes it cannot carry, such as 4K@100, are not offered).
 - OpenGL/Vulkan rendering on the NVIDIA GPU, NVENC/NVDEC.
 
 ## Trying it
