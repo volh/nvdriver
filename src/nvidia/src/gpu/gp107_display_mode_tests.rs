@@ -129,6 +129,36 @@ fn dell_4k100_needs_hbr3() {
 }
 
 #[test]
+fn dell_4k100_displayid_timing_has_a_vpll_and_valid_dp_symbols() {
+    let timing = Timing {
+        clock_khz: 906_000,
+        hactive: 3840,
+        hsync_start: 3888,
+        hsync_end: 3920,
+        htotal: 4000,
+        vactive: 2160,
+        vsync_start: 2163,
+        vsync_end: 2168,
+        vtotal: 2265,
+        hsync_positive: true,
+        vsync_positive: false,
+        interlaced: false,
+    };
+    assert_eq!(timing.refresh_mhz(), 100_000);
+    let pll = gt215_pll(&VPLL0, timing.clock_khz).unwrap();
+    assert_eq!(pll.p, 1);
+    assert_eq!(pll.m, 2);
+    assert_eq!(pll.n, 66);
+    assert_eq!(pll.fraction, 0x138e);
+    let raster = Raster::from_timing(&timing).unwrap();
+    let link = DpLink::choose(0x1e, 4, true, timing.clock_khz, 24).unwrap();
+    let (h, v) = link.blank_symbols(&raster, timing.clock_khz);
+    assert_eq!((h, v), (130, 1895));
+    assert!(link.watermark(timing.clock_khz, 24) < 64);
+    assert!(timing.clock_khz * 1000 < 1 << 31);
+}
+
+#[test]
 fn non_timing_descriptors_are_skipped() {
     let mut edid = [0u8; 128];
     edid[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);

@@ -256,6 +256,7 @@ const DP2_HASHT: u16 = 0x0006;
 const DP2_HASHM: u16 = 0x0f81;
 const DP2_CONNECTOR: u8 = 0x46;
 use nv_rs_core::gpu::gp107_display_mode::{gt215_pll, pll_limits, DpLink, Raster, Timing};
+use nv_rs_core::gpu::gp107_dp::{ReceiverCaps, TrainingPattern, TrainingState};
 
 fn rom8(rom: &[u8], at: usize) -> Result<u8, i32> {
     rom.get(at).copied().ok_or(-22)
@@ -546,26 +547,25 @@ impl LiveEngine {
     }
 
     /// Sink status 0x202..0x207: [lane0_1, lane2_3, align, sink, adjust0_1, adjust2_3].
-    fn dp_sense(&self, stat: &mut [u8; 6], delay_us: u32) -> Result<(), i32> {
+    fn dp_sense(&self, state: &mut TrainingState, delay_us: u32) -> Result<(), i32> {
         ScriptIo { engine: self }.delay_us(delay_us);
-        self.dpcd_read(0x202, &mut stat[..])
+        self.dpcd_read(0x202, &mut state.status)?;
+        if state.post_cursor2 {
+            let mut pc = [0];
+            state.post_cursor2_status = match self.dpcd_read(0x20c, &mut pc) {
+                Ok(()) => pc[0],
+                Err(_) => 0,
+            };
+        }
+        Ok(())
     }
 
     /// Apply the sink's requested swing/pre-emphasis (`nvkm_dp_train_drive`).
-    fn dp_drive(&self, rom: &[u8], out: &DpOut, lanes: u32, stat: &[u8; 6], conf: &mut [u8; 4]) -> Result<(), i32> {
+    fn dp_drive(&self, rom: &[u8], out: &DpOut, lanes: u32, state: &mut TrainingState) -> Result<(), i32> {
         let loff = DP2_SOR * 0x800 + 0x80;
         for lane in 0..lanes as usize {
-            let adjust = (stat[4 + (lane >> 1)] >> ((lane & 1) * 4)) & 0xf;
-            let (mut pre, mut swing) = ((adjust & 0x0c) >> 2, adjust & 0x03);
-            let high_swing = 3 - pre;
-            if pre >= 3 {
-                pre = 3 | 0x04;
-                swing = 3 - (pre & 3);
-            } else if swing >= high_swing {
-                swing = high_swing | 0x04;
-            }
-            conf[lane] = (pre << 3) | swing;
-            let (dc, pe, pu) = dp_drive_cfg(rom, out, 0, swing & 3, pre & 3)?;
+            let (pc, swing, pre) = state.configure_lane(lane);
+            let (dc, pe, pu) = dp_drive_cfg(rom, out, pc, swing, pre)?;
             let shift = lane as u32 * 8;
             let dc_reg = self.reg(0x61_c118 + loff)? & !(0xff << shift);
             let pe_reg = self.reg(0x61_c120 + loff)? & !(0xff << shift);
@@ -580,34 +580,38 @@ impl LiveEngine {
             let pc_reg = self.reg(0x61_c13c + loff)? & !(0xff << shift);
             self.write_pascal_register(u64::from(0x61_c13c + loff), pc_reg)?;
         }
-        self.dpcd_write(0x103, &conf[..lanes as usize])
+        self.dpcd_write(0x103, &state.config[..lanes as usize])?;
+        if state.post_cursor2 {
+            self.dpcd_write(0x10f, &state.post_cursor2_config)?;
+        }
+        Ok(())
     }
 
     /// Training pattern on source and sink (`nvkm_dp_train_pattern`, link B).
-    fn dp_pattern(&self, pattern: u8) -> Result<(), i32> {
-        let data = match pattern {
-            0 => 0x1010_1010,
-            1 => 0x0101_0101,
-            2 => 0x0202_0202,
-            _ => 0x0303_0303,
-        };
-        self.display_mask(0x61_c12c + DP2_SOR * 0x800, 0x1f1f_1f1f, data)?;
+    fn dp_pattern(&self, pattern: TrainingPattern) -> Result<(), i32> {
+        self.display_mask(0x61_c12c + DP2_SOR * 0x800, 0x1f1f_1f1f, pattern.source_word())?;
         let mut sink = [0u8; 1];
         self.dpcd_read(0x102, &mut sink)?;
-        sink[0] = (sink[0] & !0x0f) | pattern;
-        if pattern != 0 {
-            sink[0] |= 0x20;
-        } else {
-            sink[0] &= !0x20;
-        }
+        sink[0] = pattern.sink_byte(sink[0]);
         self.dpcd_write(0x102, &sink)
+    }
+
+    fn gp107_dp_caps(&self) -> Result<ReceiverCaps, i32> {
+        ReceiverCaps::read(|address, bytes| {
+            self.dpcd_read(address, bytes)?;
+            self.display_note(0x4c47_0430, address);
+            for word in bytes.chunks_exact(4) {
+                self.display_note(0x4c47_0431, u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+            }
+            Ok(())
+        })
     }
 
     /// Route the DP-2 pad to SOR0 link B, power SOR0, wait for the sink and
     /// put it in D0 (`nvkm_outp_route`, `nv50_sor_power`, DP_SET_POWER).
     /// Returns the sink's DPCD receiver capabilities. Notes 0x4c470407/8 the
     /// route words before, 0x4c470409 caps read attempts, 0x4c470401 DPCD 0..3.
-    fn gp107_dp_prepare(&self) -> Result<[u8; 16], (u32, i32)> {
+    fn gp107_dp_prepare(&self) -> Result<ReceiverCaps, (u32, i32)> {
         let pad = DP2_AUX * 0x50;
         self.display_mask(0xd970 + pad, 0xc003, 0x2).map_err(|e| (3, e))?;
         self.display_mask(0xd97c + pad, 0x1, 0).map_err(|e| (3, e))?;
@@ -615,18 +619,17 @@ impl LiveEngine {
         self.display_note(0x4c47_0408, self.reg(0x61_2388).unwrap_or(u32::MAX));
         self.display_mask(0x61_2388, 0x1f, 1 << 4 | (DP2_SOR + 1)).map_err(|e| (4, e))?;
         self.sor_power_up(DP2_SOR).map_err(|e| (4, e))?;
-        let mut caps = [0u8; 16];
         let mut attempts = 0u32;
-        loop {
+        let caps = loop {
             attempts += 1;
-            match self.dpcd_read(0, &mut caps) {
-                Ok(()) => break,
+            match self.gp107_dp_caps() {
+                Ok(caps) => break caps,
                 Err(error) if attempts >= 10 => return Err((5, error)),
                 Err(_) => ScriptIo { engine: self }.delay_us(50_000),
             }
-        }
+        };
         self.display_note(0x4c47_0409, attempts);
-        self.display_note(0x4c47_0401, u32::from_le_bytes([caps[0], caps[1], caps[2], caps[3]]));
+        self.display_note(0x4c47_0401, u32::from_le_bytes([caps.0[0], caps.0[1], caps.0[2], caps.0[3]]));
         let mut power = [0u8; 1];
         self.dpcd_read(0x600, &mut power).map_err(|e| (6, e))?;
         if power[0] & 7 != 1 {
@@ -636,11 +639,55 @@ impl LiveEngine {
         Ok(caps)
     }
 
+    fn gp107_dp_recover_clock(&self, rom: &[u8], out: &DpOut, caps: &ReceiverCaps, link: DpLink, state: &mut TrainingState) -> Result<(), (u32, i32)> {
+        self.dp_pattern(TrainingPattern::Tps1).map_err(|e| (13, e))?;
+        let mut voltage = 0;
+        let mut repeated = 0;
+        for _ in 0..20 {
+            self.dp_drive(rom, out, link.lanes, state).map_err(|e| (14, e))?;
+            self.dp_sense(state, caps.recovery_delay_us()).map_err(|e| (15, e))?;
+            state.recovery_tries += 1;
+            if state.clock_recovered(link.lanes) {
+                return Ok(());
+            }
+            if state.config[0] & 3 != voltage {
+                voltage = state.config[0] & 3;
+                repeated = 0;
+            }
+            repeated += 1;
+            if state.swing_exhausted(link.lanes) || repeated >= 5 {
+                break;
+            }
+        }
+        Err((19, -5))
+    }
+
+    fn gp107_dp_equalize(&self, rom: &[u8], out: &DpOut, caps: &ReceiverCaps, link: DpLink, state: &mut TrainingState) -> Result<(), (u32, i32)> {
+        let pattern = caps.equalization_pattern();
+        self.display_note(0x4c47_0432, u32::from(pattern.sink_byte(0)));
+        self.dp_pattern(pattern).map_err(|e| (16, e))?;
+        state.post_cursor2 = caps.0[2] & 0x40 != 0;
+        for attempt in 0..6 {
+            if attempt != 0 {
+                self.dp_drive(rom, out, link.lanes, state).map_err(|e| (17, e))?;
+            }
+            self.dp_sense(state, caps.equalization_delay_us()).map_err(|e| (18, e))?;
+            state.equalization_tries += 1;
+            if state.equalized(link.lanes) {
+                return Ok(());
+            }
+            if !state.clock_recovered(link.lanes) {
+                break;
+            }
+        }
+        Err((19, -5))
+    }
+
     /// Train DP-2 at `link` (`nvkm_dp_train`). Notes: 0x4c470402 CR tries
     /// << 16 | EQ tries, 0x4c470403 status 0x202..0x205, 0x4c470404 drive
     /// conf, 0x4c470405 script failures.
-    fn gp107_dp_train(&self, rom: &[u8], out: &DpOut, caps: &[u8; 16], link: DpLink) -> Result<(), (u32, i32)> {
-        let spread = if caps[3] & 1 != 0 { out.scripts[2] } else { out.scripts[3] };
+    fn gp107_dp_train(&self, rom: &[u8], out: &DpOut, caps: &ReceiverCaps, link: DpLink) -> Result<(), (u32, i32)> {
+        let spread = if caps.0[3] & 1 != 0 { out.scripts[2] } else { out.scripts[3] };
         self.run_script(rom, spread, out.flags).map_err(|e| (7, e))?;
         self.run_script(rom, out.scripts[0], out.flags).map_err(|e| (8, e))?;
         let mut cmp = out.lnkcmp;
@@ -662,66 +709,16 @@ impl LiveEngine {
         self.display_wait(0x61_c034 + soff, 0x8000_0000, 0, 2000).map_err(|e| (11, e))?;
         let lanes_set = link.lanes as u8 | if link.enhanced_framing { 0x80 } else { 0 };
         self.dpcd_write(0x100, &[link.bw as u8, lanes_set]).map_err(|e| (12, e))?;
-        let interval = u32::from(caps[0x0e] & 0x7f) * 4000;
-        let mut stat = [0u8; 6];
-        let mut conf = [0u8; 4];
-        self.dp_pattern(1).map_err(|e| (13, e))?;
-        let mut cr_tries = 0;
-        let mut voltage = conf[0] & 3;
-        let cr_done = loop {
-            self.dp_drive(rom, out, link.lanes, &stat, &mut conf).map_err(|e| (14, e))?;
-            self.dp_sense(&mut stat, if interval != 0 { interval } else { 100 }).map_err(|e| (15, e))?;
-            let mut done = true;
-            let mut abort = false;
-            for lane in 0..link.lanes as usize {
-                if (stat[lane >> 1] >> ((lane & 1) * 4)) & 1 == 0 {
-                    done = false;
-                    abort = conf[lane] & 0x04 != 0;
-                    break;
-                }
-            }
-            if conf[0] & 3 != voltage {
-                voltage = conf[0] & 3;
-                cr_tries = 0;
-            }
-            cr_tries += 1;
-            if done || abort || cr_tries >= 5 {
-                break done;
-            }
-        };
-        let mut eq_tries = 0;
-        let mut eq_done = false;
-        if cr_done {
-            let tps3 = caps[0] >= 0x12 && caps[2] & 0x40 != 0;
-            self.dp_pattern(if tps3 { 3 } else { 2 }).map_err(|e| (16, e))?;
-            loop {
-                if eq_tries != 0 {
-                    self.dp_drive(rom, out, link.lanes, &stat, &mut conf).map_err(|e| (17, e))?;
-                }
-                self.dp_sense(&mut stat, if interval != 0 { interval } else { 400 }).map_err(|e| (18, e))?;
-                eq_done = stat[2] & 1 != 0;
-                let mut cr_ok = true;
-                for lane in 0..link.lanes as usize {
-                    let state = (stat[lane >> 1] >> ((lane & 1) * 4)) & 0xf;
-                    if state & 1 == 0 {
-                        cr_ok = false;
-                    }
-                    if state & 0x6 != 0x6 {
-                        eq_done = false;
-                    }
-                }
-                eq_tries += 1;
-                if eq_done || !cr_ok || eq_tries > 5 {
-                    break;
-                }
-            }
-        }
-        let _ = self.dp_pattern(0);
-        let _ = self.run_script(rom, out.scripts[1], out.flags);
-        self.display_note(0x4c47_0402, cr_tries << 16 | eq_tries);
-        self.display_note(0x4c47_0403, u32::from_le_bytes([stat[0], stat[1], stat[2], stat[3]]));
-        self.display_note(0x4c47_0404, u32::from_le_bytes(conf));
-        if eq_done { Ok(()) } else { Err((19, -5)) }
+        self.display_note(0x4c47_0415, link.bw << 8 | link.lanes);
+        let mut state = TrainingState::default();
+        let result = self.gp107_dp_recover_clock(rom, out, caps, link, &mut state)
+            .and_then(|()| self.gp107_dp_equalize(rom, out, caps, link, &mut state));
+        let stopped = self.dp_pattern(TrainingPattern::Disabled).map_err(|e| (19, e));
+        let after = self.run_script(rom, out.scripts[1], out.flags).map_err(|e| (19, e));
+        self.display_note(0x4c47_0402, state.recovery_tries << 16 | state.equalization_tries);
+        self.display_note(0x4c47_0403, u32::from_le_bytes([state.status[0], state.status[1], state.status[2], state.status[3]]));
+        self.display_note(0x4c47_0404, u32::from_le_bytes(state.config));
+        result.and(stopped).and(after)
     }
 }
 
@@ -1032,12 +1029,7 @@ impl LiveEngine {
         let raster = Raster::from_timing(&timing).ok_or((21, -22))?;
         self.display_note(0x4c47_0413, timing.clock_khz);
         self.display_note(0x4c47_0414, timing.hactive << 16 | timing.vactive);
-        // HBR3 link training is untested on this board (Nouveau lost the
-        // Dell's 4K@100 at HBR3); stay at HBR2 or below.
-        let max_bw = u32::from(caps[1]).min(0x14);
-        let lanes = u32::from(caps[2] & 0x1f);
-        let ef = caps[2] & 0x80 != 0;
-        let link = DpLink::choose(max_bw, lanes, ef, timing.clock_khz, 24).ok_or((22, -34))?;
+        let link = caps.choose_link(timing.clock_khz).ok_or((22, -34))?;
         self.display_note(0x4c47_0415, link.bw << 8 | link.lanes);
         match self.gp107_dp_train(rom, &out, &caps, link) {
             Ok(()) => self.display_note(0x4c47_0406, 1),
@@ -1126,6 +1118,13 @@ impl LiveEngine {
             return 0;
         }
         u32::from(self.reg(0xd958 + pad).is_ok_and(|stat| stat & 0x1000_0000 != 0))
+    }
+
+    pub(crate) fn gp107_display_max_pixel_khz(&mut self) -> u32 {
+        if self.gp107_display_connected() == 0 {
+            return 0;
+        }
+        self.gp107_dp_caps().map_or(0, |caps| caps.max_pixel_khz())
     }
 
     /// EDID of the DP-2 sink: the base block and every extension block it
@@ -1217,11 +1216,7 @@ impl LiveEngine {
             self.gp107_display_off(rom)?;
         }
         let caps = self.gp107_dp_prepare().map_err(|(_, e)| e)?;
-        // HBR3 link training is untested on this board (Nouveau lost the
-        // Dell's 4K@100 at HBR3); stay at HBR2 or below.
-        let max_bw = u32::from(caps[1]).min(0x14);
-        let lanes = u32::from(caps[2] & 0x1f);
-        let link = DpLink::choose(max_bw, lanes, caps[2] & 0x80 != 0, timing.clock_khz, 24).ok_or(-34)?;
+        let link = caps.choose_link(timing.clock_khz).ok_or(-34)?;
         self.gp107_dp_train(rom, &out, &caps, link).map_err(|(_, e)| e)?;
         let req = ModeRequest { timing, raster, link, fb, pitch };
         self.gp107_set_mode(rom, out.flags, &req).map_err(|(_, e)| e)?;

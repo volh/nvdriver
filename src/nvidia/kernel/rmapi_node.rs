@@ -458,6 +458,15 @@ pub(crate) unsafe fn gp107_display_connected(gpu_id: u32) -> u32 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp107_display_max_pixel_khz(gpu_id: u32) -> u32 {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .map_or(0, |engine| engine.gp107_display_max_pixel_khz())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gp107_display_edid(gpu_id: u32, out: &mut [u8]) -> i32 {
     unsafe {
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {

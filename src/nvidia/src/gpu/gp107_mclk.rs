@@ -265,72 +265,6 @@ pub const SEQ_P8_RETRAIN_DOWN: [u32; 155] = [
     0x028f9800, 0x00020016, 0x00000000,
 ];
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decode(words: &[u32]) -> Option<(usize, usize)> {
-        let (mut index, mut stops) = (0usize, 0usize);
-        while index < words.len() {
-            let header = words[index];
-            let count = (header >> 16) as usize;
-            let op = header & 0xffff;
-            if count == 0 || index + count > words.len() || op == 0x34 {
-                return None;
-            }
-            if op == 0x21 {
-                for pair in words[index + 1..index + count].chunks(2) {
-                    if (0x61_0000..0x64_0000).contains(&pair[0]) {
-                        return None;
-                    }
-                }
-            }
-            if op == 0x20 {
-                stops += 1;
-            }
-            index += count;
-            if op == 0x16 {
-                return Some((index, stops));
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn scripts_are_headless_and_end_in_exit() {
-        for script in [
-            &SEQ_P8_RETRAIN_UP[..],
-            &SEQ_P8_TO_P0[..],
-            &SEQ_P0_TO_P8[..],
-            &SEQ_P8_RETRAIN_DOWN[..],
-        ] {
-            assert_eq!(&script[..3], &[0x0003_0020, 1, 0]);
-            assert_eq!(decode(script), Some((script.len(), 2)));
-            assert!(script.len() * 4 <= SEQ_MAX_BYTES);
-        }
-    }
-
-    #[test]
-    fn fbpa_050_field_matches_trace() {
-        assert_eq!(fbpa_050_rmw(0xff10_0447, true), 0xff10_1047);
-        assert_eq!(fbpa_050_rmw(0xff10_1045, false), 0xff10_0445);
-    }
-
-    #[test]
-    fn entry_states_match_trace() {
-        assert!(p8_entry_ok(0x9801_0002, 0x0004_3b01, 1));
-        assert!(!p8_entry_ok(0x9803_0001, 0x0004_3b01, 2));
-        assert!(p0_entry_ok(0x9803_0001, 2));
-        assert!(!p0_entry_ok(0x9801_0002, 1));
-    }
-
-    #[test]
-    fn rpc_carries_unit_and_length() {
-        let rpc = build_seq_rpc(0x430);
-        assert_eq!(rpc[1], PMU_UNIT_SEQ);
-        assert_eq!(&rpc[0x18..0x1c], &0x430u32.to_le_bytes());
-    }
-}
 /// Training-pattern RAM writes stock makes at its first open, in order
 /// (trace lines 755787-757290, CPU writes only, no reads in between).
 pub const TRAINING_PATTERNS: [(u32, u32); 1504] = [
@@ -1939,3 +1873,70 @@ pub const STATE_INIT_MEMORY: [(u32, u32); 73] = [
     (0x009a065c, 0x00000000),
     (0x009a0584, 0x04004000),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(words: &[u32]) -> Option<(usize, usize)> {
+        let (mut index, mut stops) = (0usize, 0usize);
+        while index < words.len() {
+            let header = words[index];
+            let count = (header >> 16) as usize;
+            let op = header & 0xffff;
+            if count == 0 || index + count > words.len() || op == 0x34 {
+                return None;
+            }
+            if op == 0x21 {
+                for pair in words[index + 1..index + count].chunks(2) {
+                    if (0x61_0000..0x64_0000).contains(&pair[0]) {
+                        return None;
+                    }
+                }
+            }
+            if op == 0x20 {
+                stops += 1;
+            }
+            index += count;
+            if op == 0x16 {
+                return Some((index, stops));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn scripts_are_headless_and_end_in_exit() {
+        for script in [
+            &SEQ_P8_RETRAIN_UP[..],
+            &SEQ_P8_TO_P0[..],
+            &SEQ_P0_TO_P8[..],
+            &SEQ_P8_RETRAIN_DOWN[..],
+        ] {
+            assert_eq!(&script[..3], &[0x0003_0020, 1, 0]);
+            assert_eq!(decode(script), Some((script.len(), 2)));
+            assert!(script.len() * 4 <= SEQ_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn fbpa_050_field_matches_trace() {
+        assert_eq!(fbpa_050_rmw(0xff10_0447, true), 0xff10_1047);
+        assert_eq!(fbpa_050_rmw(0xff10_1045, false), 0xff10_0445);
+    }
+
+    #[test]
+    fn entry_states_match_trace() {
+        assert!(p8_entry_ok(0x9801_0002, 0x0004_3b01, 1));
+        assert!(!p8_entry_ok(0x9803_0001, 0x0004_3b01, 2));
+        assert!(p0_entry_ok(0x9803_0001, 2));
+        assert!(!p0_entry_ok(0x9801_0002, 1));
+    }
+
+    #[test]
+    fn rpc_carries_unit_and_length() {
+        let rpc = build_seq_rpc(0x430);
+        assert_eq!(rpc[1], PMU_UNIT_SEQ);
+        assert_eq!(&rpc[0x18..0x1c], &0x430u32.to_le_bytes());
+    }
+}

@@ -1822,6 +1822,22 @@ pub unsafe extern "C" fn nv_rs_modeset_gp107_connected(gpu_id: u32) -> u32 {
     }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gp107_max_pixel_khz(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::gp107_display_max_pixel_khz(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 /// GP107 display: the DP-2 sink's EDID (base block and every announced
 /// extension, up to 7, as far as `len` allows) into `buf` (at least 256
 /// bytes); returns the byte count or -errno.

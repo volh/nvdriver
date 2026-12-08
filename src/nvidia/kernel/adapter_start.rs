@@ -2606,6 +2606,7 @@ fn gp107_disable_no_snoop(lease: &GpuLease) -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gp107_cold_post_if_needed(
     lease: &GpuLease,

@@ -6,6 +6,51 @@ static unsigned int checks;
 #define CHECK(v) do{assert(v);checks++;}while(0)
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
+static void display_byte_access(struct nv_rs_pci *lease)
+{
+ u8 byte=0;
+ CHECK(!nv_rs_pci_write32(lease,8,0x11223344));
+ CHECK(!nv_rs_pci_read8(lease,9,&byte)&&byte==0x33);
+ CHECK(!nv_rs_pci_write8(lease,9,0xaa));
+ u32 word=0;
+ CHECK(!nv_rs_pci_read32(lease,8,&word)&&word==0x1122aa44);
+ CHECK(nv_rs_pci_read8(lease,sizeof mmio,&byte)==-ERANGE);
+ CHECK(nv_rs_pci_write8(lease,sizeof mmio,0)==-ERANGE);
+}
+static void display_io_decode(struct nv_rs_pci *lease,struct pci_dev *p)
+{
+ CHECK(nv_rs_pci_io_decode(lease,true)==0);
+ CHECK(p->io_decode);
+ CHECK(nv_rs_pci_io_decode(lease,true)==1);
+ CHECK(nv_rs_pci_io_decode(lease,false)==1);
+ CHECK(!p->io_decode);
+ p->command_read_error=-EIO;
+ CHECK(nv_rs_pci_io_decode(lease,true)==-EIO);
+ p->command_read_error=0;
+ config_write_error=-EIO;
+ CHECK(nv_rs_pci_io_decode(lease,true)==-EIO);
+ config_write_error=0;
+}
+static void display_devinit_config(struct nv_rs_pci *lease,struct pci_dev *p)
+{
+ config_space[PCI_ROM_ADDRESS/4]=0xdead0001;
+ p->device_control=PCI_EXP_DEVCTL_NOSNOOP_EN|0x20;
+ p->link_control=0x40;
+ p->ltr_offset=0x100;
+ config_space[(p->ltr_offset+PCI_LTR_MAX_SNOOP_LAT)/4]=0;
+ CHECK(!nv_rs_pci_devinit_config(lease,15));
+ CHECK(config_space[PCI_ROM_ADDRESS/4]==0);
+ CHECK(p->device_control==0x20);
+ CHECK(p->link_control==(PCI_EXP_LNKCTL_CLKREQ_EN|0x40));
+ CHECK(config_space[(p->ltr_offset+PCI_LTR_MAX_SNOOP_LAT)/4]==0x17ff17ff);
+ CHECK(pci_infos==1);
+ config_read_error=-EIO;
+ CHECK(nv_rs_pci_devinit_config(lease,15)==-EIO);
+ config_read_error=0;
+ config_write_error=-EIO;
+ CHECK(nv_rs_pci_devinit_config(lease,15)==-EIO);
+ config_write_error=0;
+}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -64,6 +109,9 @@ int main(void){
  /* Looking up our own owned device balances its extra temporary reference too. */
  lookup_device=&p;CHECK(!nv_rs_pci_function_present(lease,0,0,0,0,&present)&&present);CHECK(p.references==2);
  lookup_device=NULL;
+ display_byte_access(lease);
+ display_io_decode(lease,&p);
+ display_devinit_config(lease,&p);
  u32 v=0xabcdef;CHECK(nv_rs_pci_read32(lease,1,&v)==-EINVAL&&v==0xabcdef);CHECK(nv_rs_pci_read32(lease,sizeof mmio,&v)==-ERANGE);
  CHECK(!nv_rs_pci_write32(lease,4,0x12345678));CHECK(!nv_rs_pci_read32(lease,4,&v)&&v==0x12345678);CHECK(!nv_rs_pci_flush32(lease,4,&v));
  CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(nv_rs_pci_negotiate_dma(lease,32)==-EBUSY);CHECK(nv_rs_pci_dma_acquire(lease,32)==-EBUSY);CHECK(p.dev.mask==((1ULL<<48)-1));

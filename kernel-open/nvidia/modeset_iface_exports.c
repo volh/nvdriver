@@ -40,6 +40,7 @@ extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
                                       u32 extra_unplug_mask);
 extern u32 nv_rs_modeset_gp107_connected(u32 gpu_id);
+extern u32 nv_rs_modeset_gp107_max_pixel_khz(u32 gpu_id);
 extern int nv_rs_modeset_gp107_edid(u32 gpu_id, u8 *buf, u32 len);
 struct nv_rs_gp107_disp_mode;
 extern int nv_rs_modeset_gp107_commit(u32 gpu_id, const struct nv_rs_gp107_disp_mode *mode, u64 fb, u32 pitch);
@@ -206,6 +207,7 @@ EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_gp107_connected);
+EXPORT_SYMBOL(nv_rs_modeset_gp107_max_pixel_khz);
 EXPORT_SYMBOL(nv_rs_modeset_gp107_edid);
 EXPORT_SYMBOL(nv_rs_modeset_gp107_commit);
 EXPORT_SYMBOL(nv_rs_modeset_vram_free);

@@ -2627,7 +2627,7 @@ mod bar1_window_tests {
 
     #[test]
     fn window_pte_matches_span_encoding_and_layout() {
-        let table = 0xf0_0000_000u64 & !0xfff;
+        let table = 0x000f_0000_0000_u64 & !0xfff;
         let span = Bar1VramSpan::new(table, 0xe000_0000, 0x1000).unwrap();
         let window =
             Bar1Window::new(table, 0xd000_0000, 0x200_0000, 0xc000_0000, 0x40_0000).unwrap();

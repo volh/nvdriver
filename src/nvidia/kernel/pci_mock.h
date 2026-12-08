@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -16,6 +17,14 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_MEM 0x200
 #define IORESOURCE_UNSET 0x20000000UL
 #define PCI_COMMAND 0x04
+#define PCI_COMMAND_IO 0x01
+#define PCI_ROM_ADDRESS 0x30
+#define PCI_EXT_CAP_ID_LTR 0x18
+#define PCI_LTR_MAX_SNOOP_LAT 0x04
+#define PCI_EXP_DEVCTL 0x08
+#define PCI_EXP_DEVCTL_NOSNOOP_EN 0x0800
+#define PCI_EXP_LNKCTL 0x10
+#define PCI_EXP_LNKCTL_CLKREQ_EN 0x0100
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
 #define PCI_EXP_DEVSTA 0x0a
@@ -75,7 +84,9 @@ struct pci_host_bridge {bool preserve_config;};
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout;
 int command_read_error, device_status_read_error;
-u16 device_status;
+u16 device_status, device_control, link_control;
+bool io_decode;
+int ltr_offset;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
@@ -88,7 +99,9 @@ static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
 #endif
 static u32 mmio[NV_RS_PCI_MOCK_MMIO_DWORDS],config_space[1024];
 static unsigned int config_reads;
-static int config_read_error;
+static int config_read_error, config_write_error;
+static unsigned int pci_infos;
+#define pci_info(d,...) ((void)(d),++pci_infos)
 #define WARN_ON_ONCE(v) ((v)?(++warnings,true):false)
 /* Kernel log lines: counted, not printed. */
 static int dev_infos,dev_warns;
@@ -104,8 +117,20 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
  lookup_gets++;return pci_dev_get(lookup_device);
 }
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
- assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
+ assert((p==lookup_device||p==current)&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
+}
+static inline int pci_write_config_dword(struct pci_dev *p, unsigned int offset, u32 value)
+{
+    assert((p == lookup_device || p == current) && offset <= 0xffc && !(offset & 3));
+    if (config_write_error) return config_write_error;
+    config_space[offset / 4] = value;
+    return 0;
+}
+static inline int pci_find_ext_capability(struct pci_dev *p, int capability)
+{
+    assert(capability == PCI_EXT_CAP_ID_LTR);
+    return p->ltr_offset;
 }
 #ifdef NV_RS_PCI_TEST_REBAR
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
@@ -182,8 +207,16 @@ static bool pci_is_pcie(struct pci_dev *p)
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_COMMAND);
-    *value = p->master ? PCI_COMMAND_MASTER : 0;
+    *value = (p->master ? PCI_COMMAND_MASTER : 0) | (p->io_decode ? PCI_COMMAND_IO : 0);
     return p->command_read_error;
+}
+static int pci_write_config_word(struct pci_dev *p, int where, u16 value)
+{
+    assert(where == PCI_COMMAND);
+    if (config_write_error) return config_write_error;
+    p->master = (value & PCI_COMMAND_MASTER) != 0;
+    p->io_decode = (value & PCI_COMMAND_IO) != 0;
+    return 0;
 }
 #endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
@@ -192,9 +225,27 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
 }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
-    assert(where == PCI_EXP_DEVSTA);
-    *value = p->device_status;
+    switch (where) {
+    case PCI_EXP_DEVSTA: *value = p->device_status; break;
+    case PCI_EXP_DEVCTL: *value = p->device_control; break;
+    case PCI_EXP_LNKCTL: *value = p->link_control; break;
+    default: assert(false);
+    }
     return p->device_status_read_error;
+}
+static inline int pcie_capability_clear_word(struct pci_dev *p, int where, u16 mask)
+{
+    assert(where == PCI_EXP_DEVCTL);
+    if (config_write_error) return config_write_error;
+    p->device_control &= ~mask;
+    return 0;
+}
+static inline int pcie_capability_set_word(struct pci_dev *p, int where, u16 mask)
+{
+    assert(where == PCI_EXP_LNKCTL);
+    if (config_write_error) return config_write_error;
+    p->link_control |= mask;
+    return 0;
 }
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);
@@ -211,5 +262,17 @@ static u32 readl(const void *address)
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline u8 readb(const void *address)
+{
+    assert(address >= (const void *)mmio && (const char *)address < (const char *)mmio + sizeof mmio);
+    mmio_reads++;
+    return *(const u8 *)address;
+}
+static inline void writeb(u8 value, void *address)
+{
+    assert(address >= (void *)mmio && (char *)address < (char *)mmio + sizeof mmio);
+    mmio_writes++;
+    *(u8 *)address = value;
+}
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}

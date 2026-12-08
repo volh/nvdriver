@@ -93,6 +93,7 @@ pub mod gp107_clock_transition;
 pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
 pub mod gp107_display_mode;
+pub mod gp107_dp;
 pub mod gp107_mclk;
 pub mod gp107_pmu_init;
 pub mod gp107_sec2;
