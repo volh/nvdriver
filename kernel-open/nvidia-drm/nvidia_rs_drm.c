@@ -406,6 +406,8 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	/* Set by gpu_remove while the device stays listed for vblank delivery. */
+	bool removing;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3014,14 +3016,20 @@ err_free:
 	return ret;
 }
 
-static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
+static void nv_rs_drm_unplug_device(struct nv_rs_drm_device *nv_dev)
+{
+	drm_dev_unplug(nv_dev->dev);
+	if (modeset)
+		drm_atomic_helper_shutdown(nv_dev->dev);
+}
+
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev, bool unplugged)
 {
 	if (!nv_dev)
 		return;
 	if (nv_dev->dev) {
-		drm_dev_unplug(nv_dev->dev);
-		if (modeset)
-			drm_atomic_helper_shutdown(nv_dev->dev);
+		if (!unplugged)
+			nv_rs_drm_unplug_device(nv_dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);
@@ -3051,15 +3059,25 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id) {
-			list_del(&nv_dev->link);
+		if (nv_dev->gpu_id == gpu_id && !nv_dev->removing) {
+			nv_dev->removing = true;
 			found = nv_dev;
 			break;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
-	if (found)
-		nv_rs_drm_destroy_device(found);
+	if (!found)
+		return;
+	/* Stay listed until the shutdown commit is done: vblanks reach DRM only
+	 * through nv_rs_drm_cb_vblank's lookup in this list. Delisted first, a
+	 * compositor's pending flip and the shutdown's own commit waited out
+	 * their timeouts (vblank WARN, then 2x10 s flip_done) on 2026-12-09. */
+	if (found->dev)
+		nv_rs_drm_unplug_device(found);
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_del(&found->link);
+	mutex_unlock(&nv_rs_drm_list_lock);
+	nv_rs_drm_destroy_device(found, true);
 }
 
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
@@ -3068,7 +3086,7 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev && !nv_dev->removing)
 			drm_kms_helper_poll_disable(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
@@ -3080,7 +3098,7 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev && !nv_dev->removing) {
 			drm_kms_helper_poll_enable(nv_dev->dev);
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 		}
@@ -3095,7 +3113,7 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev && !nv_dev->removing)
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
@@ -3206,7 +3224,7 @@ static void __exit nv_rs_drm_exit(void)
 
 	list_for_each_entry_safe(nv_dev, tmp, &to_free, link) {
 		list_del(&nv_dev->link);
-		nv_rs_drm_destroy_device(nv_dev);
+		nv_rs_drm_destroy_device(nv_dev, false);
 	}
 
 	/* Cancel any armed semsurf timeout works and drain deferred fence releases. */
