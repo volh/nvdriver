@@ -2095,10 +2095,11 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
+        fresh_vram: bool,
         graphics: &NonContextInit,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _| {
+        self.run_runtime_inner(lease, shadow, fb_bytes, fresh_vram, graphics, None, |resources, _| {
             run(resources)
         })
         .map_err(|err| match err {
@@ -2112,6 +2113,7 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
+        fresh_vram: bool,
         graphics: &NonContextInit,
         board: &RuntimeClockBoard,
         run: impl FnOnce(
@@ -2123,6 +2125,7 @@ impl PreparedFirmware {
             lease,
             shadow,
             fb_bytes,
+            fresh_vram,
             graphics,
             Some(board),
             |resources, control| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
@@ -2135,6 +2138,7 @@ impl PreparedFirmware {
         lease: &GpuLease,
         shadow: u64,
         fb_bytes: u64,
+        fresh_vram: bool,
         graphics: &NonContextInit,
         board: Option<&RuntimeClockBoard>,
         run: impl FnOnce(
@@ -2168,6 +2172,7 @@ impl PreparedFirmware {
             &mut aperture,
             shadow,
             fb_bytes,
+            fresh_vram,
             owner_lease,
             pmu_baseline,
         ));
@@ -2272,7 +2277,9 @@ struct ActiveAcrCycle {
     scratch: u64,
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
-    original: ImageBuffer,
+    /// VRAM under the cycle's region as found, restored at the end; None when this load
+    /// POSTed the GPU itself (nothing to preserve).
+    original: Option<ImageBuffer>,
     before: [(u64, u64); 2],
     sec2_mask: u32,
     sec2_pmc: u32,
@@ -2292,6 +2299,7 @@ impl ActiveAcrCycle {
         aperture: &mut Aperture<'_>,
         shadow: u64,
         fb_bytes: u64,
+        fresh_vram: bool,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
     ) -> Result<Self, Gp107ClockRunError> {
@@ -2349,14 +2357,23 @@ impl ActiveAcrCycle {
             0,
             page_tables.bytes_mut(),
         )?;
-        let mut original = ImageBuffer::allocate((end - shadow) as usize).map_err(|error| {
-            if with_pmu {
-                Gp107ClockRunError::Fallback(error)
-            } else {
-                Gp107ClockRunError::Fatal(error)
-            }
-        })?;
-        read_snapshot(aperture, shadow, original.bytes_mut())?;
+        // The snapshot is read one word at a time through PRAMIN (about 2.4 s for this region
+        // at PCIe Gen1) and written back and checked at the end (about 2.6 s). After this
+        // load's own cold POST the region holds nothing from an earlier owner, so skip both.
+        let original = if fresh_vram {
+            unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00bb, (end - shadow) as u32) };
+            None
+        } else {
+            let mut original = ImageBuffer::allocate((end - shadow) as usize).map_err(|error| {
+                if with_pmu {
+                    Gp107ClockRunError::Fallback(error)
+                } else {
+                    Gp107ClockRunError::Fatal(error)
+                }
+            })?;
+            read_snapshot(aperture, shadow, original.bytes_mut())?;
+            Some(original)
+        };
         let pmu = framebuffer
             .map(pmu::SessionStorage::allocate)
             .transpose()
@@ -2494,7 +2511,7 @@ impl ActiveAcrCycle {
             self.instance,
             &unload,
             &self.unload_image,
-            &self.original,
+            self.original.as_ref(),
             self.before,
             self.sec2_mask,
             &self.state,
@@ -2669,7 +2686,7 @@ fn restore_acr_transaction(
     instance: u64,
     unload: &AcrFirmware<'_>,
     unload_image: &ImageBuffer,
-    original: &ImageBuffer,
+    original: Option<&ImageBuffer>,
     before: [(u64, u64); 2],
     sec2_mask: u32,
     state: &AcrState,
@@ -2706,7 +2723,7 @@ fn restore_acr_transaction(
     }
     // Keep GR/FIFO in reset until the saved instance and its PTEs are
     // restored and read back.
-    if state.touched_vram {
+    if let (true, Some(original)) = (state.touched_vram, original) {
         write_image(aperture, shadow, original.bytes())?;
         check_image(aperture, shadow, original.bytes())?;
         unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };

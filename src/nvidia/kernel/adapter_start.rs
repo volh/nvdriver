@@ -2476,6 +2476,7 @@ fn try_gp107_runtime_clock(
     graphics: &crate::gp107_gr::NonContextInit,
     shadow: u64,
     fb_bytes: u64,
+    fresh_vram: bool,
 ) -> Result<bool, i32> {
     use crate::gp107_firmware::{self, Gp107ClockRunError};
     unsafe extern "C" {
@@ -2494,7 +2495,7 @@ fn try_gp107_runtime_clock(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime_with_clock(
-        lease, shadow, fb_bytes, graphics, &board,
+        lease, shadow, fb_bytes, fresh_vram, graphics, &board,
         |resources, clock| serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, Some(clock)),
     );
     note_gp107_retirement(pci);
@@ -2523,7 +2524,7 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     }
     gp107_disable_no_snoop(lease)?;
-    gp107_cold_post_if_needed(lease, profile)?;
+    let fresh_vram = gp107_cold_post_if_needed(lease, profile)?;
     {
         unsafe extern "C" {
             fn nv_rs_gp107_display_probe() -> bool;
@@ -2562,7 +2563,7 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes, fresh_vram)? {
         return Ok(true);
     }
     let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
@@ -2571,7 +2572,7 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, fresh_vram, &graphics, |resources| {
         serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, None)
     });
     note_gp107_retirement(pci);
@@ -2606,24 +2607,26 @@ fn gp107_disable_no_snoop(lease: &GpuLease) -> Result<(), i32> {
     Ok(())
 }
 
+/// Ok(true) when this call POSTed the GPU: it had lost power (boot or D3cold), so VRAM holds
+/// no state from an earlier owner.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gp107_cold_post_if_needed(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
     unsafe extern "C" {
         fn nv_rs_gp107_cold_post() -> bool;
     }
     if !unsafe { nv_rs_gp107_cold_post() } {
-        return Ok(());
+        return Ok(false);
     }
     let posted = {
         let mut guard = unsafe { lease.lock_register_io()? };
         nv_rs_core::gpu::vbios_devinit::gp104_posted(&mut guard)
     };
     if posted == Some(true) {
-        return Ok(());
+        return Ok(false);
     }
     let pci = lease.pci_token();
     let device = lease.device()?;
@@ -2652,7 +2655,7 @@ fn gp107_cold_post_if_needed(
         unsafe { nv_rs_bringup_note(pci, 0x4c47_02e0, mask << 16 | (result as u32 & 0xffff)) };
     }
     let mut guard = unsafe { lease.lock_register_io()? };
-    crate::devinit_bringup::gp107_cold_post(&mut guard, device, &firmware, &rom).map(|_| ())
+    crate::devinit_bringup::gp107_cold_post(&mut guard, device, &firmware, &rom).map(|_| true)
 }
 
 #[inline(never)]
