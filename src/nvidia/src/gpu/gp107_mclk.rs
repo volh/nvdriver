@@ -206,6 +206,70 @@ pub const SEQ_P8_TO_P0: [u32; 268] = [
     0x00000000, 0x00000000, 0x00020016, 0x00000000,
 ];
 
+/// Memory PLL coefficients: M bits 7:0, N bits 15:8, P bits 21:16.
+pub const MPLL_COEFF: u32 = 0x0013_2004;
+/// Stock's P0 memory PLL coefficients on this board, M 1, N 12, P 1: the value stock read while
+/// building its up-switch (trace 764752) and then left alone, so its computed value equals it.
+/// With the P0 reference PLL (`0x132024 = 0x0005_3601` in `SEQ_P8_TO_P0`), N 12 gives P0's
+/// 3504 MHz; N 8 gives two thirds of it.
+pub const P0_MPLL_COEFF: u32 = 0x0001_0c01;
+
+/// RM 580.178.04 `_nv020830rm`, the memory-PLL step of the SEQ script builder: the new
+/// coefficient word keeps bits 31:29 and 27:22 of the current one, takes M and N from the PLL
+/// calculation and sets P to 1 (bit 28 is set only in a mode the P0 switch does not use).
+pub const fn p0_mpll_coeff(current: u32) -> u32 {
+    (current & 0xefc0_0000) | (P0_MPLL_COEFF & 0x003f_ffff)
+}
+
+/// `SEQ_P8_TO_P0` as `_nv020830rm` builds it when `0x132004` differs from the computed value:
+/// the same WRITE_REG run, with `0x132004 = P0_MPLL_COEFF` between disabling the PLL
+/// (`0x132000 = 0x9801_0000`) and enabling it (`0x9801_0001`). Stock skips the write when the
+/// value already matches, which is why the warm trace has none. After nvidia_rs's own cold POST
+/// the register reads `0x0001_0801` (N 8), so without this write P0 ran at two thirds of
+/// 3504 MHz.
+pub const SEQ_P8_TO_P0_MPLL: [u32; 270] = with_mpll_coeff(&SEQ_P8_TO_P0, P0_MPLL_COEFF);
+
+/// Inserts `0x132004 = coeff` before the first `0x132000` write that sets the enable bit, inside
+/// the same WRITE_REG (`0x21`) opcode, and adds the pair to that opcode's word count.
+const fn with_mpll_coeff(script: &[u32; 268], coeff: u32) -> [u32; 270] {
+    let (mut index, mut header, mut enable) = (0usize, usize::MAX, usize::MAX);
+    while index < script.len() && enable == usize::MAX {
+        let count = (script[index] >> 16) as usize;
+        assert!(count != 0);
+        if script[index] & 0xffff == 0x21 {
+            let mut pair = index + 1;
+            while pair + 1 < index + count {
+                if script[pair] == MPLL_CTRL && script[pair + 1] & 1 != 0 {
+                    header = index;
+                    enable = pair;
+                    break;
+                }
+                pair += 2;
+            }
+        }
+        index += count;
+    }
+    assert!(enable != usize::MAX);
+    let mut out = [0u32; 270];
+    let mut from = 0usize;
+    while from < script.len() {
+        let to = if from < enable { from } else { from + 2 };
+        out[to] = script[from];
+        from += 1;
+    }
+    out[header] = script[header] + (2 << 16);
+    out[enable] = MPLL_COEFF;
+    out[enable + 1] = coeff;
+    out
+}
+
+/// `UP_P8_TO_P0` with `SEQ_P8_TO_P0_MPLL` in place of `SEQ_P8_TO_P0`.
+pub const UP_P8_TO_P0_MPLL: [Step; 13] = {
+    let mut steps = UP_P8_TO_P0;
+    steps[9] = Step::Seq(&SEQ_P8_TO_P0_MPLL, 0x52);
+    steps
+};
+
 /// Headless P0 (3504 MHz) -> P8 (405 MHz) (kick at trace 932297).
 pub const SEQ_P0_TO_P8: [u32; 241] = [
     0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0910, 0x240c0000, 0x009a0914, 0x240c0000,
@@ -1916,6 +1980,44 @@ mod tests {
             assert_eq!(&script[..3], &[0x0003_0020, 1, 0]);
             assert_eq!(decode(script), Some((script.len(), 2)));
             assert!(script.len() * 4 <= SEQ_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn cold_up_switch_writes_the_p0_mpll_coefficients() {
+        assert_eq!(p0_mpll_coeff(0x0001_0801), P0_MPLL_COEFF);
+        assert_eq!(p0_mpll_coeff(P0_MPLL_COEFF), P0_MPLL_COEFF);
+        assert_eq!(p0_mpll_coeff(0x1001_0801), P0_MPLL_COEFF);
+        let enable = SEQ_P8_TO_P0
+            .windows(4)
+            .position(|w| w == [MPLL_CTRL, 0x9801_0000, MPLL_CTRL, 0x9801_0001])
+            .unwrap()
+            + 2;
+        let header = enable - 9;
+        assert_eq!(SEQ_P8_TO_P0[header], 0x000b_0021);
+        assert_eq!(SEQ_P8_TO_P0_MPLL[header], 0x000d_0021);
+        assert_eq!(SEQ_P8_TO_P0_MPLL[..header], SEQ_P8_TO_P0[..header]);
+        assert_eq!(
+            SEQ_P8_TO_P0_MPLL[header + 1..enable],
+            SEQ_P8_TO_P0[header + 1..enable]
+        );
+        assert_eq!(
+            SEQ_P8_TO_P0_MPLL[enable..enable + 2],
+            [MPLL_COEFF, P0_MPLL_COEFF]
+        );
+        assert_eq!(SEQ_P8_TO_P0_MPLL[enable + 2..], SEQ_P8_TO_P0[enable..]);
+        assert_eq!(
+            decode(&SEQ_P8_TO_P0_MPLL),
+            Some((SEQ_P8_TO_P0_MPLL.len(), 2))
+        );
+        assert!(SEQ_P8_TO_P0_MPLL.len() * 4 <= SEQ_MAX_BYTES);
+        for (index, (warm, cold)) in UP_P8_TO_P0.iter().zip(UP_P8_TO_P0_MPLL.iter()).enumerate() {
+            if index == 9 {
+                assert_eq!(*warm, Step::Seq(&SEQ_P8_TO_P0, 0x52));
+                assert_eq!(*cold, Step::Seq(&SEQ_P8_TO_P0_MPLL, 0x52));
+            } else {
+                assert_eq!(warm, cold);
+            }
         }
     }
 

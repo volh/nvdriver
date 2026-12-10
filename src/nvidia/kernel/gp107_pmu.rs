@@ -1216,8 +1216,20 @@ impl Session {
             }
             io.note(0x4c47_02e8, 0x00ff_0000);
         }
+        // Stock's script builder (_nv020830rm) writes the memory PLL coefficients into the
+        // up-switch only when they differ from P0's. They do after our own cold POST (N 8
+        // instead of 12, which ran P0 at two thirds of its clock). Note 0x4c4702f4: the value
+        // before the up-switch, 0x4c4702f5: after it.
         let steps: &[gp107_mclk::Step] = if up {
-            &gp107_mclk::UP_P8_TO_P0
+            let coeff = io.register(gp107_mclk::MPLL_COEFF)?;
+            io.note(0x4c47_02f4, coeff);
+            if coeff == gp107_mclk::P0_MPLL_COEFF {
+                &gp107_mclk::UP_P8_TO_P0
+            } else if gp107_mclk::p0_mpll_coeff(coeff) == gp107_mclk::P0_MPLL_COEFF {
+                &gp107_mclk::UP_P8_TO_P0_MPLL
+            } else {
+                return Err(INVALID_STATE);
+            }
         } else {
             &gp107_mclk::DOWN_P0_TO_P8
         };
@@ -1230,6 +1242,10 @@ impl Session {
         let ctrl = io.register(gp107_mclk::MPLL_CTRL)?;
         let source = io.register(gp107_mclk::MCLK_SOURCE)?;
         io.note(NOTE_MCLK, (u32::from(up) << 31) | (source << 24) | (ctrl & 0xff_ffff));
+        if up {
+            let coeff = io.register(gp107_mclk::MPLL_COEFF)?;
+            io.note(0x4c47_02f5, coeff);
+        }
         unsafe extern "C" {
             fn nv_rs_gp107_fbpa160_bit4() -> bool;
             fn nv_rs_gp107_fbpa390_clear() -> bool;
