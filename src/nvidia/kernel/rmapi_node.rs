@@ -2038,6 +2038,16 @@ pub(crate) unsafe fn update_live_telemetry(
                     }
                 }
             }
+            // GP107: GDDR5 clock from the memory PLLs (nouveau gk104 read_mem; 405 MHz at
+            // P8 and 3504 MHz at P0 on the GTX 1050 Ti Max-Q, as stock reports). Without
+            // this the Pascal default (1251 MHz) stayed in place.
+            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x7 {
+                if let Some(khz) =
+                    nv_rs_core::gpu::gp107_mclk::mem_clock_khz(|register| rd(u64::from(register)))
+                {
+                    f.live_mclk_khz = khz;
+                }
+            }
         }
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_200_000).contains(&uv) {

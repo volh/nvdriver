@@ -263,6 +263,65 @@ const fn with_mpll_coeff(script: &[u32; 268], coeff: u32) -> [u32; 270] {
     out
 }
 
+/// Live memory clock in kHz from the PLL registers, computed as nouveau `nvkm/subdev/clk/gk104.c`
+/// `read_mem`, `read_pll` and `read_div` do (MIT; the same register layout as this board's
+/// scripts). On this board it gives the values stock 580.196.07 reports in nvidia-smi, 405 MHz
+/// at P8 and 3504 MHz at P0 (2026-12-04 baseline), from the register values `SEQ_P0_TO_P8` and
+/// `SEQ_P8_TO_P0` leave. Not derived from the closed driver. None when a read fails, the PLL in
+/// use is off, or the reference PLL runs from a VCO (`0x137320` source 3, not used on this board).
+pub fn mem_clock_khz(mut read: impl FnMut(u32) -> u32) -> Option<u32> {
+    let mut rd = |register: u32| {
+        let value = read(register);
+        (value >> 20 != 0xbad && value != u32::MAX).then_some(value)
+    };
+    // nouveau `nvkm_device_ctor`: crystal from strap bits 22 and 6 of 0x101000.
+    let crystal = match rd(0x0010_1000)? & 0x0040_0040 {
+        0x0000_0000 => 13_500u64,
+        0x0000_0040 => 14_318,
+        0x0040_0000 => 27_000,
+        _ => 25_000,
+    };
+    let source = rd(0x0013_7320)?;
+    let reference_input = match source & 3 {
+        0 if source & 0x0003_0000 == 0x0003_0000 => 108_000,
+        0 => crystal,
+        2 => 100_000,
+        _ => return None,
+    };
+    let pll = |ctrl: u32, coeff: u32, input: u64, fraction: u16, post: u32| -> Option<u64> {
+        if ctrl & 1 == 0 {
+            return None;
+        }
+        let n = u64::from((coeff >> 8) & 0xff);
+        let m = u64::from(coeff & 0xff);
+        let p = u64::from(post.max(1));
+        let fractional = (u64::from(fraction.wrapping_add(4096)) * input) >> 13;
+        (input * n + fractional).checked_div(m * p)
+    };
+    let reference = |rd: &mut dyn FnMut(u32) -> Option<u32>| -> Option<u64> {
+        let coeff = rd(0x0013_2024)?;
+        let fraction = (rd(0x0013_2030)? >> 16) as u16;
+        pll(
+            rd(0x0013_2020)?,
+            coeff,
+            reference_input,
+            fraction,
+            (coeff >> 16) & 0x3f,
+        )
+    };
+    let khz = match rd(0x0013_73f4)? & 0xf {
+        1 => reference(&mut rd)?,
+        2 => {
+            let input = reference(&mut rd)?;
+            let coeff = rd(MPLL_COEFF)?;
+            let post = if coeff & 0x1000_0000 != 0 { 2 } else { 1 };
+            pll(rd(MPLL_CTRL)?, coeff, input, 0xf000, post)?
+        }
+        _ => return None,
+    };
+    u32::try_from(khz).ok()
+}
+
 /// `UP_P8_TO_P0` with `SEQ_P8_TO_P0_MPLL` in place of `SEQ_P8_TO_P0`.
 pub const UP_P8_TO_P0_MPLL: [Step; 13] = {
     let mut steps = UP_P8_TO_P0;
@@ -1981,6 +2040,50 @@ mod tests {
             assert_eq!(decode(script), Some((script.len(), 2)));
             assert!(script.len() * 4 <= SEQ_MAX_BYTES);
         }
+    }
+
+    fn registers(pairs: &[(u32, u32)]) -> impl FnMut(u32) -> u32 + '_ {
+        |register| {
+            pairs
+                .iter()
+                .find(|(r, _)| *r == register)
+                .map_or(0xbadf_1000, |(_, v)| *v)
+        }
+    }
+
+    #[test]
+    fn mem_clock_matches_stock_reports() {
+        // Register values the traced scripts leave; stock reported 3504 and 405 MHz.
+        let p0 = [
+            (0x0010_1000, 0x0040_0000),
+            (0x0013_7320, 0),
+            (0x0013_73f4, 0x0000_1112),
+            (0x0013_2000, 0x9803_0001),
+            (0x0013_2004, 0x0001_0c01),
+            (0x0013_2020, 0x2003_0001),
+            (0x0013_2024, 0x0005_3601),
+            (0x0013_2030, 0xf25f_1009),
+        ];
+        assert_eq!(mem_clock_khz(registers(&p0)), Some(3_504_000));
+        let p8 = [
+            (0x0010_1000, 0x0040_0000),
+            (0x0013_7320, 0),
+            (0x0013_73f4, 0x0000_1111),
+            (0x0013_2020, 0x2003_0001),
+            (0x0013_2024, 0x0004_3b01),
+            (0x0013_2030, 0x1000_000f),
+        ];
+        assert_eq!(mem_clock_khz(registers(&p8)), Some(405_000));
+        // The cold-POST memory PLL (N 8) would run P0 at two thirds.
+        let mut cold = p0;
+        cold[4].1 = 0x0001_0801;
+        assert_eq!(mem_clock_khz(registers(&cold)), Some(2_336_000));
+        let mut off = p0;
+        off[3].1 = 0x9803_0000;
+        assert_eq!(mem_clock_khz(registers(&off)), None);
+        let mut faulted = p8;
+        faulted[4].1 = 0xbadf_5040;
+        assert_eq!(mem_clock_khz(registers(&faulted)), None);
     }
 
     #[test]
